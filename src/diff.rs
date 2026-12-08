@@ -6,10 +6,10 @@
 //! as regular files are opened, and printed paths have control characters escaped.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -19,8 +19,47 @@ use crate::{overlay, paths, state};
 
 #[derive(clap::Args)]
 pub struct Args {
+    /// Color each line by status; `--color` alone means `always`
+    #[arg(
+        long,
+        value_name = "WHEN",
+        value_enum,
+        default_value = "auto",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "always"
+    )]
+    color: ColorWhen,
+
     /// State id printed by `deltawrap launch`
     id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ColorWhen {
+    /// Color when stdout is a terminal, `TERM` is not `dumb` and `NO_COLOR` is unset or empty
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorWhen {
+    fn enabled(
+        self,
+        stdout_is_terminal: bool,
+        term: Option<&OsStr>,
+        no_color: Option<&OsStr>,
+    ) -> bool {
+        match self {
+            ColorWhen::Always => true,
+            ColorWhen::Never => false,
+            ColorWhen::Auto => {
+                stdout_is_terminal
+                    && term != Some(OsStr::new("dumb"))
+                    && no_color.is_none_or(OsStr::is_empty)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,16 +116,21 @@ pub fn run(args: Args) -> Result<ExitCode, String> {
         Err(e) => return Err(format!("src {}: {e}", meta.src.display())),
     }
     let changes = compute(&meta.src, &state.upper())?;
-    match print(&changes) {
+    let color = args.color.enabled(
+        io::stdout().is_terminal(),
+        std::env::var_os("TERM").as_deref(),
+        std::env::var_os("NO_COLOR").as_deref(),
+    );
+    match print(&changes, color) {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(format!("cannot write output: {e}")),
         _ => Ok(ExitCode::SUCCESS),
     }
 }
 
-fn print(changes: &[Change]) -> io::Result<()> {
+fn print(changes: &[Change], color: bool) -> io::Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
     for change in changes {
-        writeln!(out, "{}", line(change))?;
+        writeln!(out, "{}", colored(change, color))?;
     }
     out.flush()
 }
@@ -416,6 +460,22 @@ fn line(change: &Change) -> String {
     }
 }
 
+/// `line(change)`, wrapped in an SGR color when `color` is true:
+/// A green, D red, M yellow, R cyan.
+fn colored(change: &Change, color: bool) -> String {
+    let line = line(change);
+    if !color {
+        return line;
+    }
+    let sgr = match change {
+        Change::Added { .. } => "32",
+        Change::Deleted { .. } => "31",
+        Change::Modified { .. } => "33",
+        Change::Renamed { .. } => "36",
+    };
+    format!("\x1b[{sgr}m{line}\x1b[m")
+}
+
 fn entry(path: &Path, kind: Kind) -> String {
     let mut s = escape(path);
     if kind == Kind::Dir {
@@ -723,6 +783,64 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
         assert_eq!(fx.changes(), ["A  f2s", "D  f2s"]);
         drop(socket);
+    }
+
+    #[test]
+    fn colored_wraps_whole_line_by_status() {
+        let path = |p: &str| PathBuf::from(p);
+        let cases = [
+            (
+                Change::Added {
+                    path: path("a"),
+                    kind: Kind::Dir,
+                },
+                "\x1b[32mA  a/\x1b[m",
+            ),
+            (
+                Change::Deleted {
+                    path: path("d"),
+                    kind: Kind::File,
+                },
+                "\x1b[31mD  d\x1b[m",
+            ),
+            (
+                Change::Modified {
+                    path: path("m"),
+                    kind: Kind::File,
+                },
+                "\x1b[33mM  m\x1b[m",
+            ),
+            (
+                Change::Renamed {
+                    from: path("x"),
+                    to: path("y"),
+                },
+                "\x1b[36mR  x -> y\x1b[m",
+            ),
+        ];
+        for (change, expected) in &cases {
+            assert_eq!(colored(change, true), *expected);
+            assert_eq!(colored(change, false), line(change));
+        }
+        // An escape sequence in a file name is printed escaped inside the color.
+        let evil = Change::Added {
+            path: path("x\x1b[m"),
+            kind: Kind::File,
+        };
+        assert_eq!(colored(&evil, true), "\x1b[32mA  x\\x1b[m\x1b[m");
+    }
+
+    #[test]
+    fn color_when() {
+        let some = |s: &'static str| Some(OsStr::new(s));
+        let auto = ColorWhen::Auto;
+        assert!(auto.enabled(true, some("xterm-256color"), None));
+        assert!(auto.enabled(true, None, some("")));
+        assert!(!auto.enabled(false, some("xterm"), None));
+        assert!(!auto.enabled(true, some("dumb"), None));
+        assert!(!auto.enabled(true, some("xterm"), some("1")));
+        assert!(ColorWhen::Always.enabled(false, some("dumb"), some("1")));
+        assert!(!ColorWhen::Never.enabled(true, some("xterm"), None));
     }
 
     #[test]
