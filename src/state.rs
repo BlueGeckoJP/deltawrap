@@ -1,0 +1,181 @@
+//! State directories: `${XDG_STATE_HOME:-~/.local/state}/deltawrap/<id>/`
+//! holding the overlay's `upper/` and `work/` and a `meta` JSON file.
+
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, Permissions};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Local, SecondsFormat};
+use serde::Serialize;
+
+/// Format version written to `meta`.
+const META_VERSION: u32 = 1;
+/// Maximum length of the src name part of an id.
+const NAME_MAX: usize = 20;
+
+pub struct State {
+    pub id: String,
+    pub dir: PathBuf,
+}
+
+impl State {
+    pub fn upper(&self) -> PathBuf {
+        self.dir.join("upper")
+    }
+
+    pub fn work(&self) -> PathBuf {
+        self.dir.join("work")
+    }
+}
+
+#[derive(Serialize)]
+struct Meta<'a> {
+    version: u32,
+    id: &'a str,
+    /// Absolute path of the overlay's lower directory on the host.
+    src: &'a Path,
+    /// Path where the overlay is mounted inside the sandbox.
+    mount: &'a Path,
+    started_at: String,
+    command: Vec<String>,
+}
+
+/// Returns `${XDG_STATE_HOME}/deltawrap`, or `~/.local/state/deltawrap` when
+/// `XDG_STATE_HOME` is unset, empty or relative.
+pub fn base_dir(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/state"))
+        .join("deltawrap")
+}
+
+/// Creates `<base>/<id>/` with `upper/`, `work/` and `meta`.
+/// The id is `<YYYYmmdd-HHMM>-<src name>-<4 random alphanumerics>`; the directory
+/// is created exclusively and the random part is regenerated on collision.
+/// On error nothing is left under `base` except `base` itself.
+pub fn create(
+    base: &Path,
+    src: &Path,
+    mount: &Path,
+    command: &[OsString],
+    now: DateTime<Local>,
+) -> Result<State, String> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(base)
+        .map_err(|e| format!("cannot create {}: {e}", base.display()))?;
+
+    let prefix = format!("{}-{}-", now.format("%Y%m%d-%H%M"), src_name(src));
+    // TempDir removes the directory on drop unless keep() is called.
+    let dir = tempfile::Builder::new()
+        .prefix(&prefix)
+        .rand_bytes(4)
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(base)
+        .map_err(|e| format!("cannot create state directory in {}: {e}", base.display()))?;
+    let id = dir
+        .path()
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+
+    for sub in ["upper", "work"] {
+        let path = dir.path().join(sub);
+        fs::create_dir(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    }
+
+    let meta = Meta {
+        version: META_VERSION,
+        id: &id,
+        src,
+        mount,
+        started_at: now.to_rfc3339_opts(SecondsFormat::Secs, false),
+        command: command
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect(),
+    };
+    let mut json =
+        serde_json::to_vec_pretty(&meta).map_err(|e| format!("cannot encode meta: {e}"))?;
+    json.push(b'\n');
+    let meta_path = dir.path().join("meta");
+    fs::write(&meta_path, json)
+        .map_err(|e| format!("cannot write {}: {e}", meta_path.display()))?;
+
+    Ok(State {
+        id,
+        dir: dir.keep(),
+    })
+}
+
+/// The basename of `src` with characters outside `A-Za-z0-9._-` replaced by `_`,
+/// truncated to `NAME_MAX` characters.
+fn src_name(src: &Path) -> String {
+    src.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(NAME_MAX)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn src_name_replaces_and_truncates() {
+        assert_eq!(src_name(Path::new("/x/Downloads")), "Downloads");
+        assert_eq!(src_name(Path::new("/x/my files (1)")), "my_files__1_");
+        assert_eq!(src_name(Path::new("/x/ダウンロード")), "______");
+        assert_eq!(src_name(Path::new("/x/.config")), ".config");
+        assert_eq!(
+            src_name(Path::new("/x/abcdefghijklmnopqrstuvwxyz")),
+            "abcdefghijklmnopqrst"
+        );
+    }
+
+    #[test]
+    fn create_makes_layout_and_meta() {
+        let base_parent = tempfile::tempdir().unwrap();
+        let base = base_parent.path().join("deltawrap");
+        let now = Local.with_ymd_and_hms(2026, 12, 8, 22, 36, 12).unwrap();
+        let src = Path::new("/home/u/Downloads");
+        let command = [OsString::from("claude"), OsString::from("--flag")];
+
+        let state = create(&base, src, src, &command, now).unwrap();
+
+        let random = state.id.strip_prefix("20261208-2236-Downloads-").unwrap();
+        assert_eq!(random.len(), 4);
+        assert!(random.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_eq!(state.dir, base.join(&state.id));
+        assert!(state.upper().is_dir());
+        assert!(state.work().is_dir());
+        let mode = fs::metadata(&state.dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(state.dir.join("meta")).unwrap()).unwrap();
+        assert_eq!(meta["version"], 1);
+        assert_eq!(meta["id"], state.id.as_str());
+        assert_eq!(meta["src"], "/home/u/Downloads");
+        assert_eq!(meta["mount"], "/home/u/Downloads");
+        assert_eq!(
+            meta["started_at"],
+            now.to_rfc3339_opts(SecondsFormat::Secs, false)
+        );
+        assert_eq!(meta["command"], serde_json::json!(["claude", "--flag"]));
+    }
+}
