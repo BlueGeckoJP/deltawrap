@@ -1,0 +1,739 @@
+//! `deltawrap diff`: lists the differences between SRC as it is now and the view
+//! inside the sandbox (SRC with the state's upper directory applied).
+//!
+//! Upper is written by the sandboxed process and is treated as untrusted:
+//! symlinks are never followed on either side, only entries that lstat reports
+//! as regular files are opened, and printed paths have control characters escaped.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::{overlay, paths, state};
+
+#[derive(clap::Args)]
+pub struct Args {
+    /// State id printed by `deltawrap launch`
+    id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+    /// FIFO, socket or device node.
+    Other,
+}
+
+/// One difference. Paths are relative to SRC.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Present inside, absent in SRC.
+    Added { path: PathBuf, kind: Kind },
+    /// Present in SRC, absent inside.
+    Deleted { path: PathBuf, kind: Kind },
+    /// Same kind on both sides; a file's content or mode differs, or a symlink's target differs.
+    Modified { path: PathBuf, kind: Kind },
+    /// A regular file deleted from `from` and added at `to` with equal size,
+    /// mtime, mode and content.
+    Renamed { from: PathBuf, to: PathBuf },
+}
+
+impl Change {
+    /// The entry's path; the destination path for renames.
+    fn path(&self) -> &Path {
+        match self {
+            Change::Added { path, .. }
+            | Change::Deleted { path, .. }
+            | Change::Modified { path, .. } => path,
+            Change::Renamed { to, .. } => to,
+        }
+    }
+
+    /// Output order of the status: A, D, M, R.
+    fn rank(&self) -> u8 {
+        match self {
+            Change::Added { .. } => 0,
+            Change::Deleted { .. } => 1,
+            Change::Modified { .. } => 2,
+            Change::Renamed { .. } => 3,
+        }
+    }
+}
+
+pub fn run(args: Args) -> Result<ExitCode, String> {
+    let home = paths::home_dir()?;
+    let (state, meta) = state::open(&state::base_dir(&home), &args.id)?;
+    match fs::metadata(&meta.src) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(format!("src {} is not a directory", meta.src.display())),
+        Err(e) => return Err(format!("src {}: {e}", meta.src.display())),
+    }
+    let changes = compute(&meta.src, &state.upper())?;
+    match print(&changes) {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(format!("cannot write output: {e}")),
+        _ => Ok(ExitCode::SUCCESS),
+    }
+}
+
+fn print(changes: &[Change]) -> io::Result<()> {
+    let mut out = BufWriter::new(io::stdout().lock());
+    for change in changes {
+        writeln!(out, "{}", line(change))?;
+    }
+    out.flush()
+}
+
+/// Computes the changes between `src` and `src` overlaid with `upper`, sorted by
+/// status (A, D, M, R) and then by path in natural order (the destination path
+/// for renames).
+pub fn compute(src: &Path, upper: &Path) -> Result<Vec<Change>, String> {
+    let mut walker = Walker {
+        src,
+        upper,
+        changes: Vec::new(),
+        buf_a: vec![0; BUF_SIZE],
+        buf_b: vec![0; BUF_SIZE],
+    };
+    let root_opaque = overlay::is_opaque(upper).map_err(io_err(upper))?;
+    walker.dir(Path::new(""), !root_opaque)?;
+    walker.detect_renames()?;
+    let mut changes = walker.changes;
+    changes.sort_by(|a, b| {
+        a.rank()
+            .cmp(&b.rank())
+            .then_with(|| paths::natural_cmp(a.path(), b.path()))
+    });
+    Ok(changes)
+}
+
+const BUF_SIZE: usize = 1 << 20;
+
+struct Walker<'a> {
+    src: &'a Path,
+    upper: &'a Path,
+    changes: Vec<Change>,
+    buf_a: Vec<u8>,
+    buf_b: Vec<u8>,
+}
+
+impl Walker<'_> {
+    /// Compares directory `rel`, which is a directory both in upper and in src.
+    /// `merge_lower` is false when `rel` or one of its ancestors is opaque in
+    /// upper; src entries then do not show through.
+    fn dir(&mut self, rel: &Path, merge_lower: bool) -> Result<(), String> {
+        let upper_names = list(&self.upper.join(rel))?;
+        let lower_names = list(&self.src.join(rel))?;
+        for name in upper_names.union(&lower_names) {
+            let path = rel.join(name);
+            let upper = match upper_names.contains(name) {
+                true => Some(lstat(&self.upper.join(&path))?),
+                false => None,
+            };
+            let lower = match lower_names.contains(name) {
+                true => Some(lstat(&self.src.join(&path))?),
+                false => None,
+            };
+            self.entry(&path, upper, lower, merge_lower)?;
+        }
+        Ok(())
+    }
+
+    fn entry(
+        &mut self,
+        path: &Path,
+        upper: Option<Metadata>,
+        lower: Option<Metadata>,
+        merge_lower: bool,
+    ) -> Result<(), String> {
+        // The entry visible inside: the upper entry if there is one, otherwise the
+        // src entry unless an opaque directory hides it. A whiteout hides both.
+        let inside = match upper {
+            None if merge_lower => return Ok(()),
+            None => None,
+            Some(m) if overlay::is_whiteout(&m) => None,
+            Some(m) => Some(m),
+        };
+        match (inside, lower) {
+            // Whiteout for a name that is not in src.
+            (None, None) => {}
+            (None, Some(lower)) => self.deleted(path, &lower)?,
+            (Some(upper), None) => self.added(path, &upper)?,
+            (Some(upper), Some(lower)) => {
+                if upper.file_type() != lower.file_type() {
+                    self.deleted(path, &lower)?;
+                    self.added(path, &upper)?;
+                    return Ok(());
+                }
+                let kind = kind(&upper);
+                let modified = match kind {
+                    Kind::Dir => {
+                        let upper_dir = self.upper.join(path);
+                        let opaque = overlay::is_opaque(&upper_dir).map_err(io_err(&upper_dir))?;
+                        self.dir(path, merge_lower && !opaque)?;
+                        false
+                    }
+                    Kind::File => self.file_differs(path, &upper, &lower)?,
+                    Kind::Symlink => {
+                        read_link(&self.upper.join(path))? != read_link(&self.src.join(path))?
+                    }
+                    Kind::Other => false,
+                };
+                if modified {
+                    self.changes.push(Change::Modified {
+                        path: path.to_path_buf(),
+                        kind,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records `path` from upper and everything under it as added.
+    fn added(&mut self, path: &Path, meta: &Metadata) -> Result<(), String> {
+        let kind = kind(meta);
+        self.changes.push(Change::Added {
+            path: path.to_path_buf(),
+            kind,
+        });
+        if kind == Kind::Dir {
+            for name in list(&self.upper.join(path))? {
+                let child = path.join(name);
+                let meta = lstat(&self.upper.join(&child))?;
+                // Under a directory that is not in src, whiteouts hide nothing.
+                if !overlay::is_whiteout(&meta) {
+                    self.added(&child, &meta)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records `path` from src and everything under it as deleted.
+    fn deleted(&mut self, path: &Path, meta: &Metadata) -> Result<(), String> {
+        let kind = kind(meta);
+        self.changes.push(Change::Deleted {
+            path: path.to_path_buf(),
+            kind,
+        });
+        if kind == Kind::Dir {
+            for name in list(&self.src.join(path))? {
+                let child = path.join(name);
+                let meta = lstat(&self.src.join(&child))?;
+                self.deleted(&child, &meta)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn file_differs(
+        &mut self,
+        path: &Path,
+        upper: &Metadata,
+        lower: &Metadata,
+    ) -> Result<bool, String> {
+        if mode(upper) != mode(lower) || upper.len() != lower.len() {
+            return Ok(true);
+        }
+        Ok(!self.contents_equal(&self.upper.join(path), &self.src.join(path))?)
+    }
+
+    /// Replaces each pair of a deleted and an added regular file with equal size,
+    /// mtime, mode and content by a rename. Added files are matched in path order;
+    /// among candidates, deleted files with the same file name come first, then
+    /// path order. Each file is used in at most one pair.
+    fn detect_renames(&mut self) -> Result<(), String> {
+        let mut deleted: HashMap<Signature, Vec<usize>> = HashMap::new();
+        for (i, change) in self.changes.iter().enumerate() {
+            if let Change::Deleted {
+                path,
+                kind: Kind::File,
+            } = change
+            {
+                let sig = signature(&lstat(&self.src.join(path))?);
+                deleted.entry(sig).or_default().push(i);
+            }
+        }
+        if deleted.is_empty() {
+            return Ok(());
+        }
+        let mut added: Vec<usize> = (0..self.changes.len())
+            .filter(|&i| {
+                matches!(
+                    self.changes[i],
+                    Change::Added {
+                        kind: Kind::File,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        added.sort_by(|&a, &b| self.changes[a].path().cmp(self.changes[b].path()));
+
+        let mut used = HashSet::new();
+        let mut pairs = Vec::new();
+        for a in added {
+            let to = self.changes[a].path().to_path_buf();
+            let Some(candidates) = deleted.get(&signature(&lstat(&self.upper.join(&to))?)) else {
+                continue;
+            };
+            let mut candidates: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|d| !used.contains(d))
+                .collect();
+            candidates.sort_by_key(|&d| {
+                let from = self.changes[d].path();
+                (from.file_name() != to.file_name(), from.to_path_buf())
+            });
+            for d in candidates {
+                let from = self.changes[d].path().to_path_buf();
+                if self.contents_equal(&self.upper.join(&to), &self.src.join(&from))? {
+                    used.insert(d);
+                    pairs.push((d, a, from, to));
+                    break;
+                }
+            }
+        }
+
+        let mut paired: HashSet<usize> = HashSet::new();
+        let mut renames = Vec::new();
+        for (d, a, from, to) in pairs {
+            paired.extend([d, a]);
+            renames.push(Change::Renamed { from, to });
+        }
+        let changes = std::mem::take(&mut self.changes);
+        self.changes = changes
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !paired.contains(i))
+            .map(|(_, c)| c)
+            .chain(renames)
+            .collect();
+        Ok(())
+    }
+
+    fn contents_equal(&mut self, a: &Path, b: &Path) -> Result<bool, String> {
+        let mut file_a = open_regular(a)?;
+        let mut file_b = open_regular(b)?;
+        loop {
+            let len_a = read_full(&mut file_a, &mut self.buf_a).map_err(io_err(a))?;
+            let len_b = read_full(&mut file_b, &mut self.buf_b).map_err(io_err(b))?;
+            if self.buf_a[..len_a] != self.buf_b[..len_b] {
+                return Ok(false);
+            }
+            if len_a == 0 {
+                return Ok(true);
+            }
+        }
+    }
+}
+
+/// Size, mtime (seconds and nanoseconds) and permission bits.
+type Signature = (u64, i64, i64, u32);
+
+fn signature(meta: &Metadata) -> Signature {
+    (meta.len(), meta.mtime(), meta.mtime_nsec(), mode(meta))
+}
+
+fn mode(meta: &Metadata) -> u32 {
+    meta.permissions().mode() & 0o7777
+}
+
+fn kind(meta: &Metadata) -> Kind {
+    let file_type = meta.file_type();
+    if file_type.is_dir() {
+        Kind::Dir
+    } else if file_type.is_file() {
+        Kind::File
+    } else if file_type.is_symlink() {
+        Kind::Symlink
+    } else {
+        Kind::Other
+    }
+}
+
+fn io_err(path: &Path) -> impl FnOnce(io::Error) -> String + '_ {
+    move |e| format!("{}: {e}", path.display())
+}
+
+fn lstat(path: &Path) -> Result<Metadata, String> {
+    fs::symlink_metadata(path).map_err(io_err(path))
+}
+
+fn read_link(path: &Path) -> Result<PathBuf, String> {
+    fs::read_link(path).map_err(io_err(path))
+}
+
+fn list(dir: &Path) -> Result<BTreeSet<OsString>, String> {
+    fs::read_dir(dir)
+        .and_then(|entries| entries.map(|e| e.map(|e| e.file_name())).collect())
+        .map_err(io_err(dir))
+}
+
+/// Opens `path` for reading without following a symlink and without blocking on
+/// a FIFO, and fails unless the opened file is a regular file.
+fn open_regular(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io_err(path))?;
+    if !file.metadata().map_err(io_err(path))?.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    Ok(file)
+}
+
+/// Reads until `buf` is full or end of file; returns the number of bytes read.
+fn read_full(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+fn line(change: &Change) -> String {
+    match change {
+        Change::Added { path, kind } => format!("A  {}", entry(path, *kind)),
+        Change::Deleted { path, kind } => format!("D  {}", entry(path, *kind)),
+        Change::Modified { path, kind } => format!("M  {}", entry(path, *kind)),
+        Change::Renamed { from, to } => format!("R  {} -> {}", escape(from), escape(to)),
+    }
+}
+
+fn entry(path: &Path, kind: Kind) -> String {
+    let mut s = escape(path);
+    if kind == Kind::Dir {
+        s.push('/');
+    }
+    s
+}
+
+/// `path` as text with backslashes doubled, newline, carriage return and tab
+/// written as `\n` `\r` `\t`, other ASCII control characters written as `\xNN`,
+/// other control characters and
+/// bidirectional formatting characters written as `\u{NNNN}`, and bytes that are
+/// not UTF-8 written as `\xNN`.
+fn escape(path: &Path) -> String {
+    let mut out = String::new();
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_ascii_control() => {
+                    let _ = write!(out, "\\x{:02x}", c as u32);
+                }
+                c if c.is_control() || is_bidi_format(c) => {
+                    let _ = write!(out, "\\u{{{:04x}}}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    out
+}
+
+fn is_bidi_format(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::tests::{make_whiteout, set_opaque};
+    use std::fs::FileTimes;
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        src: PathBuf,
+        upper: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("src");
+            let upper = dir.path().join("upper");
+            fs::create_dir(&src).unwrap();
+            fs::create_dir(&upper).unwrap();
+            Fixture {
+                _dir: dir,
+                src,
+                upper,
+            }
+        }
+
+        fn changes(&self) -> Vec<String> {
+            compute(&self.src, &self.upper)
+                .unwrap()
+                .iter()
+                .map(line)
+                .collect()
+        }
+    }
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn set_mtime(path: &Path, secs: u64) {
+        let time = SystemTime::UNIX_EPOCH + Duration::new(secs, 123_456_789);
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(time))
+            .unwrap();
+    }
+
+    /// Writes `content` at `rel` in src and in upper with the same mtime, as a
+    /// copy-up or `mv` leaves it.
+    fn copied(fx: &Fixture, from: &str, to: &str, content: &str) {
+        write(&fx.src.join(from), content);
+        write(&fx.upper.join(to), content);
+        set_mtime(&fx.src.join(from), 1_000_000);
+        set_mtime(&fx.upper.join(to), 1_000_000);
+    }
+
+    #[test]
+    fn empty_upper_has_no_changes() {
+        let fx = Fixture::new();
+        write(&fx.src.join("a/b.txt"), "x");
+        assert!(fx.changes().is_empty());
+    }
+
+    #[test]
+    fn copied_up_but_unchanged_is_not_reported() {
+        let fx = Fixture::new();
+        write(&fx.src.join("same.txt"), "x");
+        write(&fx.upper.join("same.txt"), "x");
+        set_mtime(&fx.upper.join("same.txt"), 5);
+        assert!(fx.changes().is_empty());
+    }
+
+    #[test]
+    fn sorted_by_status_then_natural_path_order() {
+        let fx = Fixture::new();
+        for name in ["file10.txt", "file2.txt", "file1.txt"] {
+            write(&fx.upper.join(name), "x");
+        }
+        write(&fx.src.join("gone"), "deleted");
+        make_whiteout(&fx.upper.join("gone"));
+        write(&fx.src.join("m"), "a");
+        write(&fx.upper.join("m"), "b");
+        copied(&fx, "r", "r2", "r");
+        make_whiteout(&fx.upper.join("r"));
+        assert_eq!(
+            fx.changes(),
+            [
+                "A  file1.txt",
+                "A  file2.txt",
+                "A  file10.txt",
+                "D  gone",
+                "M  m",
+                "R  r -> r2",
+            ]
+        );
+    }
+
+    #[test]
+    fn modified_content_and_mode() {
+        let fx = Fixture::new();
+        write(&fx.src.join("content.txt"), "abc");
+        write(&fx.upper.join("content.txt"), "abd");
+        write(&fx.src.join("mode.txt"), "x");
+        write(&fx.upper.join("mode.txt"), "x");
+        fs::set_permissions(fx.upper.join("mode.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(fx.changes(), ["M  content.txt", "M  mode.txt"]);
+    }
+
+    #[test]
+    fn added_directory_is_expanded_and_whiteouts_inside_are_ignored() {
+        let fx = Fixture::new();
+        write(&fx.upper.join("new/sub/f.txt"), "x");
+        make_whiteout(&fx.upper.join("new/stale"));
+        assert_eq!(fx.changes(), ["A  new/", "A  new/sub/", "A  new/sub/f.txt"]);
+    }
+
+    #[test]
+    fn whiteouts_delete_files_and_directory_trees() {
+        let fx = Fixture::new();
+        write(&fx.src.join("f.txt"), "x");
+        write(&fx.src.join("d/sub/g.txt"), "y");
+        write(&fx.src.join("d/h.txt"), "z");
+        make_whiteout(&fx.upper.join("f.txt"));
+        make_whiteout(&fx.upper.join("d"));
+        make_whiteout(&fx.upper.join("not-in-src"));
+        assert_eq!(
+            fx.changes(),
+            [
+                "D  d/",
+                "D  d/h.txt",
+                "D  d/sub/",
+                "D  d/sub/g.txt",
+                "D  f.txt"
+            ]
+        );
+    }
+
+    #[test]
+    fn opaque_directory_hides_src_entries() {
+        let fx = Fixture::new();
+        write(&fx.src.join("d/keep.txt"), "same");
+        write(&fx.src.join("d/gone.txt"), "gone");
+        write(&fx.src.join("d/sub/deep.txt"), "x");
+        write(&fx.upper.join("d/keep.txt"), "same");
+        write(&fx.upper.join("d/new.txt"), "new");
+        fs::create_dir(fx.upper.join("d/sub")).unwrap();
+        set_opaque(&fx.upper.join("d"), b"y");
+        assert_eq!(
+            fx.changes(),
+            ["A  d/new.txt", "D  d/gone.txt", "D  d/sub/deep.txt"]
+        );
+    }
+
+    #[test]
+    fn type_change_is_delete_and_add() {
+        let fx = Fixture::new();
+        write(&fx.src.join("t"), "file");
+        write(&fx.upper.join("t/inner.txt"), "x");
+        set_opaque(&fx.upper.join("t"), b"y");
+        assert_eq!(fx.changes(), ["A  t/", "A  t/inner.txt", "D  t"]);
+    }
+
+    #[test]
+    fn directory_replaced_by_file_is_delete_and_add() {
+        let fx = Fixture::new();
+        write(&fx.src.join("t/x"), "x");
+        write(&fx.upper.join("t"), "file");
+        assert_eq!(fx.changes(), ["A  t", "D  t/", "D  t/x"]);
+    }
+
+    #[test]
+    fn symlinks_are_compared_by_target_and_not_followed() {
+        let fx = Fixture::new();
+        fs::create_dir(fx.src.join("dir")).unwrap();
+        write(&fx.src.join("dir/x"), "x");
+        symlink("dir", fx.src.join("link")).unwrap();
+        symlink("other", fx.upper.join("link")).unwrap();
+        symlink("dir", fx.src.join("dirlink")).unwrap();
+        make_whiteout(&fx.upper.join("dirlink"));
+        assert_eq!(fx.changes(), ["D  dirlink", "M  link"]);
+    }
+
+    #[test]
+    fn renames_are_detected_by_signature_and_content() {
+        let fx = Fixture::new();
+        copied(&fx, "a.jar", "mods/a.jar", "jar");
+        make_whiteout(&fx.upper.join("a.jar"));
+        // Same size, mtime and mode but different content: not a rename.
+        copied(&fx, "b.bin", "other/b.bin", "AAA");
+        fs::write(fx.upper.join("other/b.bin"), "BBB").unwrap();
+        set_mtime(&fx.upper.join("other/b.bin"), 1_000_000);
+        make_whiteout(&fx.upper.join("b.bin"));
+        assert_eq!(
+            fx.changes(),
+            [
+                "A  mods/",
+                "A  other/",
+                "A  other/b.bin",
+                "D  b.bin",
+                "R  a.jar -> mods/a.jar",
+            ]
+        );
+    }
+
+    #[test]
+    fn rename_prefers_same_file_name() {
+        let fx = Fixture::new();
+        copied(&fx, "a/f", "c/g", "same");
+        copied(&fx, "b/g", "c/g", "same");
+        make_whiteout(&fx.upper.join("a"));
+        make_whiteout(&fx.upper.join("b"));
+        assert_eq!(
+            fx.changes(),
+            ["A  c/", "D  a/", "D  a/f", "D  b/", "R  b/g -> c/g"]
+        );
+    }
+
+    #[test]
+    fn directory_move_becomes_per_file_renames() {
+        let fx = Fixture::new();
+        copied(&fx, "dir1/a.txt", "dir2/a.txt", "a");
+        copied(&fx, "dir1/inner/b.txt", "dir2/inner/b.txt", "b");
+        make_whiteout(&fx.upper.join("dir1"));
+        assert_eq!(
+            fx.changes(),
+            [
+                "A  dir2/",
+                "A  dir2/inner/",
+                "D  dir1/",
+                "D  dir1/inner/",
+                "R  dir1/a.txt -> dir2/a.txt",
+                "R  dir1/inner/b.txt -> dir2/inner/b.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn fifo_in_upper_is_not_opened() {
+        let fx = Fixture::new();
+        write(&fx.src.join("p"), "x");
+        let c_path = std::ffi::CString::new(fx.upper.join("p").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        assert_eq!(fx.changes(), ["A  p", "D  p"]);
+    }
+
+    #[test]
+    fn special_file_type_change_is_delete_and_add() {
+        let fx = Fixture::new();
+        for (dir, name) in [(&fx.src, "s"), (&fx.upper, "s")] {
+            let c_path = std::ffi::CString::new(dir.join(name).as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_path` is NUL-terminated.
+            assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        }
+        let socket = std::os::unix::net::UnixListener::bind(fx.upper.join("f2s")).unwrap();
+        let c_path = std::ffi::CString::new(fx.src.join("f2s").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o644) }, 0);
+        assert_eq!(fx.changes(), ["A  f2s", "D  f2s"]);
+        drop(socket);
+    }
+
+    #[test]
+    fn escape_control_and_bidi_characters() {
+        let path = Path::new("a\nb\x1b[31m\u{202e}c\\d\u{85}\x7f.txt");
+        assert_eq!(
+            escape(path),
+            "a\\nb\\x1b[31m\\u{202e}c\\\\d\\u{0085}\\x7f.txt"
+        );
+        let invalid = Path::new(std::ffi::OsStr::from_bytes(b"x\xffy"));
+        assert_eq!(escape(invalid), "x\\xffy");
+        assert_eq!(escape(Path::new("日本語 file's.txt")), "日本語 file's.txt");
+    }
+}

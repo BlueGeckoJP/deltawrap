@@ -71,7 +71,7 @@ impl Bind {
 }
 
 pub fn run(args: Args) -> Result<ExitCode, String> {
-    let home = home_dir()?;
+    let home = paths::home_dir()?;
     let src = resolve_src(&args.src, &home)?;
     let ro = args
         .ro
@@ -123,16 +123,6 @@ pub fn run(args: Args) -> Result<ExitCode, String> {
     eprintln!("deltawrap: state: {}", state.dir.display());
     eprintln!("deltawrap: upper: {}", upper.display());
     Ok(exit_code(status?))
-}
-
-/// `$HOME` as an absolute path with symlinks kept.
-fn home_dir() -> Result<PathBuf, String> {
-    match std::env::var_os("HOME").map(PathBuf::from) {
-        Some(home) if home.is_absolute() => {
-            paths::absolute_lexical(&home).map_err(|e| format!("$HOME: {e}"))
-        }
-        _ => Err("$HOME must be set to an absolute path".to_owned()),
-    }
 }
 
 /// Resolves SRC with realpath and rejects anything that is not a directory, and

@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, SecondsFormat};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Format version written to `meta`.
 const META_VERSION: u32 = 1;
@@ -29,16 +29,19 @@ impl State {
     }
 }
 
-#[derive(Serialize)]
-struct Meta<'a> {
-    version: u32,
-    id: &'a str,
+/// Contents of the `meta` file.
+#[derive(Serialize, Deserialize)]
+pub struct Meta {
+    pub version: u32,
+    pub id: String,
     /// Absolute path of the overlay's lower directory on the host.
-    src: &'a Path,
+    pub src: PathBuf,
     /// Path where the overlay is mounted inside the sandbox.
-    mount: &'a Path,
-    started_at: String,
-    command: Vec<String>,
+    pub mount: PathBuf,
+    /// RFC 3339 local time at which `launch` created the state.
+    pub started_at: String,
+    /// COMMAND and ARGS given to `launch`.
+    pub command: Vec<String>,
 }
 
 /// Returns `${XDG_STATE_HOME}/deltawrap`, or `~/.local/state/deltawrap` when
@@ -90,9 +93,9 @@ pub fn create(
 
     let meta = Meta {
         version: META_VERSION,
-        id: &id,
-        src,
-        mount,
+        id: id.clone(),
+        src: src.to_path_buf(),
+        mount: mount.to_path_buf(),
         started_at: now.to_rfc3339_opts(SecondsFormat::Secs, false),
         command: command
             .iter()
@@ -110,6 +113,39 @@ pub fn create(
         id,
         dir: dir.keep(),
     })
+}
+
+/// Opens the existing state `<base>/<id>/` and reads its `meta`.
+/// `id` must be a single path component.
+pub fn open(base: &Path, id: &str) -> Result<(State, Meta), String> {
+    if id.is_empty() || id == "." || id == ".." || id.contains('/') {
+        return Err(format!("invalid state id {id:?}"));
+    }
+    let dir = base.join(id);
+    let meta_path = dir.join("meta");
+    let bytes = fs::read(&meta_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound && !dir.exists() {
+            format!("no state {id:?} in {}", base.display())
+        } else {
+            format!("cannot read {}: {e}", meta_path.display())
+        }
+    })?;
+    let meta: Meta = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("cannot parse {}: {e}", meta_path.display()))?;
+    if meta.version != META_VERSION {
+        return Err(format!(
+            "{}: unsupported meta version {} (expected {META_VERSION})",
+            meta_path.display(),
+            meta.version
+        ));
+    }
+    Ok((
+        State {
+            id: id.to_owned(),
+            dir,
+        },
+        meta,
+    ))
 }
 
 /// The basename of `src` with characters outside `A-Za-z0-9._-` replaced by `_`,
@@ -177,5 +213,24 @@ mod tests {
             now.to_rfc3339_opts(SecondsFormat::Secs, false)
         );
         assert_eq!(meta["command"], serde_json::json!(["claude", "--flag"]));
+
+        let (opened, read) = open(&base, &state.id).unwrap();
+        assert_eq!(opened.dir, state.dir);
+        assert_eq!(read.src, src);
+        assert_eq!(read.command, ["claude", "--flag"]);
+    }
+
+    #[test]
+    fn open_rejects_bad_ids_and_versions() {
+        let base = tempfile::tempdir().unwrap();
+        for id in ["", ".", "..", "../x", "a/b", "missing"] {
+            assert!(open(base.path(), id).is_err(), "{id:?}");
+        }
+        let dir = base.path().join("old");
+        fs::create_dir(&dir).unwrap();
+        let meta =
+            r#"{"version":2,"id":"old","src":"/s","mount":"/s","started_at":"","command":[]}"#;
+        fs::write(dir.join("meta"), meta).unwrap();
+        assert!(open(base.path(), "old").is_err());
     }
 }

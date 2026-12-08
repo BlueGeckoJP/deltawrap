@@ -1,5 +1,7 @@
 mod bwrap;
+mod diff;
 mod launch;
+mod overlay;
 mod paths;
 mod state;
 
@@ -21,11 +23,14 @@ struct Cli {
 enum Command {
     /// Run COMMAND in a bwrap sandbox with SRC mounted as an overlay
     Launch(launch::Args),
+    /// List differences between SRC and the sandbox view of a state
+    Diff(diff::Args),
 }
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Launch(args) => launch::run(args),
+        Command::Diff(args) => diff::run(args),
     };
     result.unwrap_or_else(|e| {
         eprintln!("deltawrap: {e}");
