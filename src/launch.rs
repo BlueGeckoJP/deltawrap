@@ -98,14 +98,21 @@ pub fn run(args: Args) -> Result<ExitCode, String> {
         }
     }
 
-    let (state, _lock) =
-        state::create(&state_base, &src, &src, &args.command, chrono::Local::now())?;
+    let ro_paths: Vec<PathBuf> = ro.into_iter().map(|b| b.path).collect();
+    let rw_paths: Vec<PathBuf> = rw.into_iter().map(|b| b.path).collect();
+    let spec = state::LaunchSpec {
+        src: &src,
+        mount: &src,
+        ro: &ro_paths,
+        rw: &rw_paths,
+        env: &args.env,
+        command: &args.command,
+    };
+    let (state, _lock) = state::create(&state_base, &spec, chrono::Local::now())?;
     eprintln!("deltawrap: id:    {}", state.id);
     eprintln!("deltawrap: state: {}", state.dir.display());
     eprintln!("deltawrap: src:   {}", src.display());
 
-    let ro_paths: Vec<PathBuf> = ro.into_iter().map(|b| b.path).collect();
-    let rw_paths: Vec<PathBuf> = rw.into_iter().map(|b| b.path).collect();
     let (upper, work) = (state.upper(), state.work());
     let sandbox = Sandbox {
         home: &home,
