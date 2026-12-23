@@ -107,7 +107,8 @@ pub fn run(args: Args) -> Result<ExitCode, String> {
         eprintln!("deltawrap: nothing to apply");
         return Ok(ExitCode::SUCCESS);
     }
-    diff::print(&changes, args.color.resolve()).map_err(|e| format!("cannot write output: {e}"))?;
+    diff::print(&diff::collapse(&changes), args.color.resolve())
+        .map_err(|e| format!("cannot write output: {e}"))?;
     if !args.yes && !confirm(changes.len(), &meta.src)? {
         eprintln!("deltawrap: nothing was applied");
         return Ok(ExitCode::FAILURE);
@@ -216,16 +217,10 @@ impl Plan {
         let mut applied: Vec<Change> = changes
             .into_iter()
             .filter_map(|change| match change {
-                Change::Renamed { from, to } => match (applies(&from), applies(&to)) {
-                    (true, true) => Some(Change::Renamed { from, to }),
-                    (true, false) => Some(Change::Deleted {
-                        path: from,
-                        kind: Kind::File,
-                    }),
-                    (false, true) => Some(Change::Added {
-                        path: to,
-                        kind: Kind::File,
-                    }),
+                Change::Renamed { from, to, kind } => match (applies(&from), applies(&to)) {
+                    (true, true) => Some(Change::Renamed { from, to, kind }),
+                    (true, false) => Some(Change::Deleted { path: from, kind }),
+                    (false, true) => Some(Change::Added { path: to, kind }),
                     (false, false) => None,
                 },
                 Change::Added { ref path, .. }
@@ -252,7 +247,7 @@ fn plan(
             Change::Added { path, .. } => sides.entry(path).or_default().0 = true,
             Change::Deleted { path, .. } => sides.entry(path).or_default().1 = true,
             Change::Modified { path, .. } => *sides.entry(path).or_default() = (true, true),
-            Change::Renamed { from, to } => {
+            Change::Renamed { from, to, .. } => {
                 sides.entry(from).or_default().1 = true;
                 sides.entry(to).or_default().0 = true;
             }

@@ -81,7 +81,7 @@ pub enum Kind {
 }
 
 /// One difference. Paths are relative to SRC.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// Present inside, absent in SRC.
     Added { path: PathBuf, kind: Kind },
@@ -89,9 +89,10 @@ pub enum Change {
     Deleted { path: PathBuf, kind: Kind },
     /// Same kind on both sides; a file's content or mode differs, or a symlink's target differs.
     Modified { path: PathBuf, kind: Kind },
-    /// A regular file deleted from `from` and added at `to` with equal size,
-    /// mtime, mode and content.
-    Renamed { from: PathBuf, to: PathBuf },
+    /// Deleted from `from` and added at `to`. `compute` emits `Kind::File` renames
+    /// (regular files with equal size, mtime, mode and content); `collapse` may also
+    /// emit `Kind::Dir` renames for whole-directory moves.
+    Renamed { from: PathBuf, to: PathBuf, kind: Kind },
 }
 
 impl Change {
@@ -121,7 +122,7 @@ pub fn run(args: Args) -> Result<ExitCode, String> {
     let (state, meta) = state::open(&state::base_dir(&home), &args.id)?;
     check_src(&meta.src)?;
     let changes = compute(&meta.src, &state.upper())?;
-    match print(&changes, args.color.resolve()) {
+    match print(&collapse(&changes), args.color.resolve()) {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(format!("cannot write output: {e}")),
         _ => Ok(ExitCode::SUCCESS),
     }
@@ -153,6 +154,289 @@ pub fn sort(changes: &mut [Change]) {
             .cmp(&b.rank())
             .then_with(|| paths::natural_cmp(a.path(), b.path()))
     });
+}
+
+fn strict_ancestors(path: &Path) -> impl Iterator<Item = &Path> {
+    path.ancestors()
+        .skip(1)
+        .take_while(|p| !p.as_os_str().is_empty())
+}
+
+fn strip_suffix_components(path: &Path, suffix: &Path) -> Option<PathBuf> {
+    let path_comps: Vec<_> = path.components().collect();
+    let suffix_comps: Vec<_> = suffix.components().collect();
+    if path_comps.len() <= suffix_comps.len() {
+        return None;
+    }
+    let split = path_comps.len() - suffix_comps.len();
+    if path_comps[split..] != suffix_comps[..] {
+        return None;
+    }
+    let mut prefix = PathBuf::new();
+    for comp in &path_comps[..split] {
+        prefix.push(comp);
+    }
+    Some(prefix)
+}
+
+/// Collapses whole-directory additions, deletions, and moves for display,
+/// returning a sorted list of changes.
+pub fn collapse(changes: &[Change]) -> Vec<Change> {
+    // Step 1: whole-directory renames (R  from/ -> to/).
+    let mut deleted_dirs: HashMap<&Path, usize> = HashMap::new();
+    let mut added_dirs: HashMap<&Path, usize> = HashMap::new();
+    for (i, change) in changes.iter().enumerate() {
+        match change {
+            Change::Deleted {
+                path,
+                kind: Kind::Dir,
+            } => {
+                deleted_dirs.insert(path.as_path(), i);
+            }
+            Change::Added {
+                path,
+                kind: Kind::Dir,
+            } => {
+                added_dirs.insert(path.as_path(), i);
+            }
+            _ => {}
+        }
+    }
+
+    let mut del_desc: HashMap<&Path, Vec<usize>> = HashMap::new();
+    let mut add_desc: HashMap<&Path, Vec<usize>> = HashMap::new();
+    let mut del_ineligible: HashSet<&Path> = HashSet::new();
+    let mut add_ineligible: HashSet<&Path> = HashSet::new();
+
+    for (i, change) in changes.iter().enumerate() {
+        match change {
+            Change::Added { path, kind } => {
+                for anc in strict_ancestors(path) {
+                    if deleted_dirs.contains_key(anc) {
+                        del_ineligible.insert(anc);
+                    }
+                    if added_dirs.contains_key(anc) {
+                        add_desc.entry(anc).or_default().push(i);
+                        if *kind != Kind::Dir {
+                            add_ineligible.insert(anc);
+                        }
+                    }
+                }
+            }
+            Change::Deleted { path, kind } => {
+                for anc in strict_ancestors(path) {
+                    if added_dirs.contains_key(anc) {
+                        add_ineligible.insert(anc);
+                    }
+                    if deleted_dirs.contains_key(anc) {
+                        del_desc.entry(anc).or_default().push(i);
+                        if *kind != Kind::Dir {
+                            del_ineligible.insert(anc);
+                        }
+                    }
+                }
+            }
+            Change::Modified { path, .. } => {
+                for anc in strict_ancestors(path) {
+                    if deleted_dirs.contains_key(anc) {
+                        del_ineligible.insert(anc);
+                    }
+                    if added_dirs.contains_key(anc) {
+                        add_ineligible.insert(anc);
+                    }
+                }
+            }
+            Change::Renamed { from, to, .. } => {
+                for anc in strict_ancestors(from) {
+                    if added_dirs.contains_key(anc) {
+                        add_ineligible.insert(anc);
+                    }
+                    if deleted_dirs.contains_key(anc) {
+                        if to != anc && to.starts_with(anc) {
+                            del_ineligible.insert(anc);
+                        } else {
+                            del_desc.entry(anc).or_default().push(i);
+                        }
+                    }
+                }
+                for anc in strict_ancestors(to) {
+                    if deleted_dirs.contains_key(anc) {
+                        del_ineligible.insert(anc);
+                    }
+                    if added_dirs.contains_key(anc) {
+                        if from != anc && from.starts_with(anc) {
+                            add_ineligible.insert(anc);
+                        } else {
+                            add_desc.entry(anc).or_default().push(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut del_candidates: Vec<&Path> = deleted_dirs.keys().copied().collect();
+    del_candidates.sort_by_key(|d| (d.components().count(), *d));
+
+    let mut consumed = vec![false; changes.len()];
+    let mut dir_renames = Vec::new();
+    for d in del_candidates {
+        let d_idx = deleted_dirs[d];
+        if consumed[d_idx] || del_ineligible.contains(d) {
+            continue;
+        }
+        let Some(d_items) = del_desc.get(d) else {
+            continue;
+        };
+        let Some((from, to)) = d_items.iter().find_map(|&i| match &changes[i] {
+            Change::Renamed { from, to, .. } => Some((from.as_path(), to.as_path())),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Ok(rel) = from.strip_prefix(d) else {
+            continue;
+        };
+        let Some(a_cand) = strip_suffix_components(to, rel) else {
+            continue;
+        };
+        let Some(&a_idx) = added_dirs.get(a_cand.as_path()) else {
+            continue;
+        };
+        if consumed[a_idx] || add_ineligible.contains(a_cand.as_path()) {
+            continue;
+        }
+        let Some(a_items) = add_desc.get(a_cand.as_path()) else {
+            continue;
+        };
+        if a_items.len() != d_items.len() {
+            continue;
+        }
+        if d_items.iter().any(|&i| consumed[i]) || a_items.iter().any(|&i| consumed[i]) {
+            continue;
+        }
+        let all_match = d_items.iter().all(|&i| match &changes[i] {
+            Change::Renamed { from, to, .. } => {
+                let (Ok(f_rel), Ok(t_rel)) = (from.strip_prefix(d), to.strip_prefix(&a_cand)) else {
+                    return false;
+                };
+                f_rel == t_rel
+            }
+            Change::Deleted {
+                path,
+                kind: Kind::Dir,
+            } => {
+                let Ok(sub) = path.strip_prefix(d) else {
+                    return false;
+                };
+                added_dirs.contains_key(a_cand.join(sub).as_path())
+            }
+            _ => false,
+        });
+        if !all_match {
+            continue;
+        }
+        consumed[d_idx] = true;
+        consumed[a_idx] = true;
+        for &i in d_items {
+            consumed[i] = true;
+        }
+        for &i in a_items {
+            consumed[i] = true;
+        }
+        dir_renames.push(Change::Renamed {
+            from: d.to_path_buf(),
+            to: a_cand,
+            kind: Kind::Dir,
+        });
+    }
+
+    // Step 2: whole-directory additions (A  dir/) and deletions (D  dir/).
+    let remaining: Vec<Change> = changes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !consumed[*i])
+        .map(|(_, c)| c.clone())
+        .chain(dir_renames)
+        .collect();
+
+    let mut rem_added_dirs: HashSet<&Path> = HashSet::new();
+    let mut rem_deleted_dirs: HashSet<&Path> = HashSet::new();
+    let mut blocked_add: HashSet<&Path> = HashSet::new();
+    let mut blocked_del: HashSet<&Path> = HashSet::new();
+
+    for change in &remaining {
+        match change {
+            Change::Added { path, kind } => {
+                if *kind == Kind::Dir {
+                    rem_added_dirs.insert(path.as_path());
+                }
+                blocked_del.extend(strict_ancestors(path));
+            }
+            Change::Deleted { path, kind } => {
+                if *kind == Kind::Dir {
+                    rem_deleted_dirs.insert(path.as_path());
+                }
+                blocked_add.extend(strict_ancestors(path));
+            }
+            Change::Modified { path, .. } => {
+                blocked_add.extend(strict_ancestors(path));
+                blocked_del.extend(strict_ancestors(path));
+            }
+            Change::Renamed { from, to, .. } => {
+                blocked_add.extend(strict_ancestors(from));
+                blocked_add.extend(strict_ancestors(to));
+                blocked_del.extend(strict_ancestors(from));
+                blocked_del.extend(strict_ancestors(to));
+            }
+        }
+    }
+
+    let kept: Vec<Change> = remaining
+        .iter()
+        .filter(|change| match change {
+            Change::Added { path, .. } => !strict_ancestors(path)
+                .any(|anc| rem_added_dirs.contains(anc) && !blocked_add.contains(anc)),
+            Change::Deleted { path, .. } => !strict_ancestors(path)
+                .any(|anc| rem_deleted_dirs.contains(anc) && !blocked_del.contains(anc)),
+            _ => true,
+        })
+        .cloned()
+        .collect();
+
+    // Step 3: suppress uncollapsed parent directories.
+    let mut kept_ancestors: HashSet<&Path> = HashSet::new();
+    for change in &kept {
+        match change {
+            Change::Added { path, .. }
+            | Change::Deleted { path, .. }
+            | Change::Modified { path, .. } => {
+                kept_ancestors.extend(strict_ancestors(path));
+            }
+            Change::Renamed { from, to, .. } => {
+                kept_ancestors.extend(strict_ancestors(from));
+                kept_ancestors.extend(strict_ancestors(to));
+            }
+        }
+    }
+
+    let mut result: Vec<Change> = kept
+        .iter()
+        .filter(|change| match change {
+            Change::Added {
+                path,
+                kind: Kind::Dir,
+            }
+            | Change::Deleted {
+                path,
+                kind: Kind::Dir,
+            } => !kept_ancestors.contains(path.as_path()),
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    sort(&mut result);
+    result
 }
 
 /// Computes the changes between `src` and `src` overlaid with `upper`, sorted by
@@ -368,7 +652,11 @@ impl Walker<'_> {
         let mut renames = Vec::new();
         for (d, a, from, to) in pairs {
             paired.extend([d, a]);
-            renames.push(Change::Renamed { from, to });
+            renames.push(Change::Renamed {
+                from,
+                to,
+                kind: Kind::File,
+            });
         }
         let changes = std::mem::take(&mut self.changes);
         self.changes = changes
@@ -471,7 +759,9 @@ fn line(change: &Change) -> String {
         Change::Added { path, kind } => format!("A  {}", entry(path, *kind)),
         Change::Deleted { path, kind } => format!("D  {}", entry(path, *kind)),
         Change::Modified { path, kind } => format!("M  {}", entry(path, *kind)),
-        Change::Renamed { from, to } => format!("R  {} -> {}", escape(from), escape(to)),
+        Change::Renamed { from, to, kind } => {
+            format!("R  {} -> {}", entry(from, *kind), entry(to, *kind))
+        }
     }
 }
 
@@ -564,6 +854,13 @@ mod tests {
         fn changes(&self) -> Vec<String> {
             compute(&self.src, &self.upper)
                 .unwrap()
+                .iter()
+                .map(line)
+                .collect()
+        }
+
+        fn collapsed(&self) -> Vec<String> {
+            collapse(&compute(&self.src, &self.upper).unwrap())
                 .iter()
                 .map(line)
                 .collect()
@@ -829,8 +1126,17 @@ mod tests {
                 Change::Renamed {
                     from: path("x"),
                     to: path("y"),
+                    kind: Kind::File,
                 },
                 "\x1b[36mR  x -> y\x1b[m",
+            ),
+            (
+                Change::Renamed {
+                    from: path("d1"),
+                    to: path("d2"),
+                    kind: Kind::Dir,
+                },
+                "\x1b[36mR  d1/ -> d2/\x1b[m",
             ),
         ];
         for (change, expected) in &cases {
@@ -868,5 +1174,199 @@ mod tests {
         let invalid = Path::new(std::ffi::OsStr::from_bytes(b"x\xffy"));
         assert_eq!(escape(invalid), "x\\xffy");
         assert_eq!(escape(Path::new("日本語 file's.txt")), "日本語 file's.txt");
+    }
+
+    #[test]
+    fn collapse_added_directory_tree() {
+        let fx = Fixture::new();
+        write(&fx.upper.join("new/sub/f.txt"), "x");
+        make_whiteout(&fx.upper.join("new/stale"));
+        assert_eq!(fx.collapsed(), ["A  new/"]);
+    }
+
+    #[test]
+    fn collapse_deleted_directory_tree() {
+        let fx = Fixture::new();
+        write(&fx.src.join("f.txt"), "x");
+        write(&fx.src.join("d/sub/g.txt"), "y");
+        write(&fx.src.join("d/h.txt"), "z");
+        make_whiteout(&fx.upper.join("f.txt"));
+        make_whiteout(&fx.upper.join("d"));
+        assert_eq!(fx.collapsed(), ["D  d/", "D  f.txt"]);
+    }
+
+    #[test]
+    fn collapse_does_not_pair_empty_directories_as_rename() {
+        let fx = Fixture::new();
+        fs::create_dir(fx.src.join("empty1")).unwrap();
+        make_whiteout(&fx.upper.join("empty1"));
+        fs::create_dir(fx.upper.join("empty2")).unwrap();
+        assert_eq!(fx.collapsed(), ["A  empty2/", "D  empty1/"]);
+    }
+
+    #[test]
+    fn collapse_whole_directory_move_with_nested_and_empty_subdirs() {
+        let fx = Fixture::new();
+        copied(&fx, "dir1/a.txt", "dir2/a.txt", "a");
+        copied(&fx, "dir1/inner/b.txt", "dir2/inner/b.txt", "b");
+        fs::create_dir(fx.src.join("dir1/empty")).unwrap();
+        fs::create_dir(fx.upper.join("dir2/empty")).unwrap();
+        make_whiteout(&fx.upper.join("dir1"));
+        assert_eq!(fx.collapsed(), ["R  dir1/ -> dir2/"]);
+    }
+
+    #[test]
+    fn collapse_partial_directory_move() {
+        let fx = Fixture::new();
+        write(&fx.src.join("dir1/keep.txt"), "keep");
+        copied(&fx, "dir1/a.txt", "dir2/a.txt", "a");
+        copied(&fx, "dir1/b.txt", "dir2/b.txt", "b");
+        copied(&fx, "dir1/sub/c.txt", "dir2/sub/c.txt", "c");
+        fs::create_dir(fx.upper.join("dir1")).unwrap();
+        make_whiteout(&fx.upper.join("dir1/a.txt"));
+        make_whiteout(&fx.upper.join("dir1/b.txt"));
+        make_whiteout(&fx.upper.join("dir1/sub"));
+        assert_eq!(
+            fx.collapsed(),
+            [
+                "R  dir1/a.txt -> dir2/a.txt",
+                "R  dir1/b.txt -> dir2/b.txt",
+                "R  dir1/sub/ -> dir2/sub/",
+            ]
+        );
+    }
+
+    #[test]
+    fn collapse_move_into_new_parent_with_sibling_added_subdir() {
+        let fx = Fixture::new();
+        copied(&fx, "dir1/a.txt", "parent/dir2/a.txt", "a");
+        write(&fx.upper.join("parent/extra/x.txt"), "x");
+        make_whiteout(&fx.upper.join("dir1"));
+        assert_eq!(
+            fx.collapsed(),
+            ["A  parent/extra/", "R  dir1/ -> parent/dir2/"]
+        );
+    }
+
+    #[test]
+    fn collapse_move_subdir_out_of_deleted_parent() {
+        let fx1 = Fixture::new();
+        copied(&fx1, "a/b/x.txt", "c/x.txt", "x");
+        make_whiteout(&fx1.upper.join("a"));
+        assert_eq!(fx1.collapsed(), ["R  a/b/ -> c/"]);
+
+        let fx2 = Fixture::new();
+        copied(&fx2, "a/b/x.txt", "b/x.txt", "x");
+        make_whiteout(&fx2.upper.join("a"));
+        assert_eq!(fx2.collapsed(), ["R  a/b/ -> b/"]);
+
+        let fx3 = Fixture::new();
+        copied(&fx3, "a/b/x.txt", "c/x.txt", "x");
+        fs::create_dir(fx3.src.join("a/empty")).unwrap();
+        make_whiteout(&fx3.upper.join("a"));
+        assert_eq!(fx3.collapsed(), ["D  a/empty/", "R  a/b/ -> c/"]);
+    }
+
+    #[test]
+    fn collapse_directory_move_with_modified_file_inside() {
+        let fx = Fixture::new();
+        copied(&fx, "dir1/a.txt", "dir2/a.txt", "a");
+        write(&fx.src.join("dir1/b.txt"), "old");
+        write(&fx.upper.join("dir2/b.txt"), "new");
+        make_whiteout(&fx.upper.join("dir1"));
+        assert_eq!(
+            fx.collapsed(),
+            [
+                "A  dir2/b.txt",
+                "D  dir1/b.txt",
+                "R  dir1/a.txt -> dir2/a.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn collapse_existing_directory_with_all_children_changed_stays_expanded() {
+        let fx = Fixture::new();
+        write(&fx.src.join("d/a.txt"), "a");
+        write(&fx.src.join("d/b.txt"), "b");
+        fs::create_dir(fx.upper.join("d")).unwrap();
+        make_whiteout(&fx.upper.join("d/a.txt"));
+        make_whiteout(&fx.upper.join("d/b.txt"));
+        fs::create_dir(fx.src.join("e")).unwrap();
+        write(&fx.upper.join("e/x.txt"), "x");
+        write(&fx.upper.join("e/y.txt"), "y");
+        assert_eq!(
+            fx.collapsed(),
+            ["A  e/x.txt", "A  e/y.txt", "D  d/a.txt", "D  d/b.txt"]
+        );
+    }
+
+    #[test]
+    fn collapse_type_changes_and_swaps() {
+        // File replaced by dir with files.
+        let fx = Fixture::new();
+        write(&fx.src.join("t"), "file");
+        write(&fx.upper.join("t/inner.txt"), "x");
+        set_opaque(&fx.upper.join("t"), b"y");
+        assert_eq!(fx.collapsed(), ["A  t/", "D  t"]);
+
+        // Dir with files replaced by file.
+        let fx = Fixture::new();
+        write(&fx.src.join("t/x"), "x");
+        write(&fx.upper.join("t"), "file");
+        assert_eq!(fx.collapsed(), ["A  t", "D  t/"]);
+
+        // Dir moved away and replaced by file.
+        let fx = Fixture::new();
+        copied(&fx, "d/x.txt", "d2/x.txt", "x");
+        write(&fx.upper.join("d"), "file");
+        assert_eq!(fx.collapsed(), ["A  d", "R  d/ -> d2/"]);
+
+        // File deleted and replaced by moved dir.
+        let fx = Fixture::new();
+        write(&fx.src.join("t"), "file");
+        copied(&fx, "d/x.txt", "t/x.txt", "x");
+        set_opaque(&fx.upper.join("t"), b"y");
+        make_whiteout(&fx.upper.join("d"));
+        assert_eq!(fx.collapsed(), ["D  t", "R  d/ -> t/"]);
+
+        // File and dir swapped.
+        let fx = Fixture::new();
+        copied(&fx, "b", "a", "file");
+        copied(&fx, "a/x.txt", "b/x.txt", "x");
+        set_opaque(&fx.upper.join("b"), b"y");
+        assert_eq!(fx.collapsed(), ["R  b -> a", "R  a/ -> b/"]);
+    }
+
+    #[test]
+    fn collapse_modified_files_stay_per_file() {
+        let fx = Fixture::new();
+        write(&fx.src.join("d/a.txt"), "1");
+        write(&fx.upper.join("d/a.txt"), "2");
+        write(&fx.src.join("d/b.txt"), "3");
+        write(&fx.upper.join("d/b.txt"), "4");
+        assert_eq!(fx.collapsed(), ["M  d/a.txt", "M  d/b.txt"]);
+    }
+
+    #[test]
+    fn collapse_renames_and_same_name_preference_fixtures() {
+        let fx = Fixture::new();
+        copied(&fx, "a.jar", "mods/a.jar", "jar");
+        make_whiteout(&fx.upper.join("a.jar"));
+        copied(&fx, "b.bin", "other/b.bin", "AAA");
+        fs::write(fx.upper.join("other/b.bin"), "BBB").unwrap();
+        set_mtime(&fx.upper.join("other/b.bin"), 1_000_000);
+        make_whiteout(&fx.upper.join("b.bin"));
+        assert_eq!(
+            fx.collapsed(),
+            ["A  other/", "D  b.bin", "R  a.jar -> mods/a.jar"]
+        );
+
+        let fx = Fixture::new();
+        copied(&fx, "a/f", "c/g", "same");
+        copied(&fx, "b/g", "c/g", "same");
+        make_whiteout(&fx.upper.join("a"));
+        make_whiteout(&fx.upper.join("b"));
+        assert_eq!(fx.collapsed(), ["D  a/", "R  b/ -> c/"]);
     }
 }
