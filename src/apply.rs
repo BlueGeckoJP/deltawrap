@@ -43,7 +43,7 @@ pub struct Args {
 pub fn run(args: Args) -> Result<ExitCode, String> {
     let home = paths::home_dir()?;
     let (state, meta) = state::open(&state::base_dir(&home), &args.id)?;
-    let _lock = state.lock()?;
+    let _lock = state.lock_apply(&meta.src)?;
     diff::check_src(&meta.src)?;
     let baseline = baseline::read(&state.baseline())?;
     if baseline.is_none() && !args.force {
@@ -62,7 +62,7 @@ pub fn run(args: Args) -> Result<ExitCode, String> {
     for path in plan.paths(Verdict::KeepHost) {
         eprintln!("deltawrap: kept (changed only in SRC): {}", escape(path));
     }
-    for (path, item) in &plan.0 {
+    for (path, item) in &plan.items {
         if item.verdict == Verdict::Unsupported
             && item.upper.as_ref().is_some_and(|u| u.kind == Kind::Other)
         {
@@ -162,11 +162,16 @@ struct Item {
 }
 
 /// Items by path; parents sort before their children.
-struct Plan(BTreeMap<PathBuf, Item>);
+struct Plan {
+    items: BTreeMap<PathBuf, Item>,
+    /// Sandbox-created directories already present in SRC (e.g. from an
+    /// interrupted run) whose final mode and mtime still need to be applied.
+    finish_dirs: BTreeMap<PathBuf, Record>,
+}
 
 impl Plan {
     fn paths(&self, verdict: Verdict) -> impl Iterator<Item = &Path> {
-        self.0
+        self.items
             .iter()
             .filter(move |(_, item)| item.verdict == verdict)
             .map(|(path, _)| path.as_path())
@@ -175,7 +180,7 @@ impl Plan {
     /// The changes that will be made. A rename with only one applicable side
     /// becomes an addition or a deletion.
     fn applied_changes(&self, changes: Vec<Change>) -> Vec<Change> {
-        let applies = |path: &Path| self.0[path].verdict.applies();
+        let applies = |path: &Path| self.items[path].verdict.applies();
         changes
             .into_iter()
             .filter_map(|change| match change {
@@ -252,7 +257,48 @@ fn plan(
             }
         }
     }
-    Ok(Plan(items))
+    let finish_dirs = match baseline {
+        Some(baseline) => collect_existing_new_dirs(src, upper, baseline, &items)?,
+        None => BTreeMap::new(),
+    };
+    Ok(Plan { items, finish_dirs })
+}
+
+fn collect_existing_new_dirs(
+    src: &Root,
+    upper: &Root,
+    baseline: &Baseline,
+    items: &BTreeMap<PathBuf, Item>,
+) -> Result<BTreeMap<PathBuf, Record>, String> {
+    let mut dirs = BTreeMap::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(dir) = pending.pop() {
+        let entries = upper
+            .read_dir(&dir)
+            .map_err(|e| format!("{}: {e}", escape(&dir)))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", escape(&dir)))?;
+            let rel = dir.join(entry.file_name());
+            let Some(u) = upper.record(&rel)? else {
+                continue;
+            };
+            if u.kind != Kind::Dir {
+                continue;
+            }
+            let Some(s) = src.record(&rel)? else {
+                continue;
+            };
+            if s.kind != Kind::Dir {
+                continue;
+            }
+            let was_dir = baseline.get(&rel).is_some_and(|b| b.kind == Kind::Dir);
+            if !was_dir && !items.contains_key(&rel) {
+                dirs.insert(rel.clone(), u);
+            }
+            pending.push(rel);
+        }
+    }
+    Ok(dirs)
 }
 
 fn judge(
@@ -353,12 +399,16 @@ fn inherit_verdicts(
 /// is asked before each entry.
 /// Running `plan` and `execute` again continues from there.
 fn execute(plan: &Plan, src: &Root, upper: &Root, stop: &dyn Fn() -> bool) -> Result<(), String> {
-    let mut new_dirs = Vec::new();
+    let mut new_dirs: BTreeMap<&Path, &Record> = plan
+        .finish_dirs
+        .iter()
+        .map(|(p, r)| (p.as_path(), r))
+        .collect();
     let result = write_and_delete(plan, src, upper, stop, &mut new_dirs);
     // Writing into a directory changes its mtime and needs write permission, so
-    // both are set at the end. After an error the owner keeps full access, so that
-    // the next run can continue inside; it does not set these again, since `diff`
-    // does not report modes and mtimes of existing directories.
+    // both are set at the end. After an error the owner keeps full access so
+    // that the next run can continue inside; the next run finds those
+    // directories via `plan.finish_dirs` and sets their final mode and mtime.
     let extra = if result.is_ok() { 0 } else { 0o700 };
     let mut finished = Ok(());
     for (path, record) in new_dirs.into_iter().rev() {
@@ -382,7 +432,7 @@ fn write_and_delete<'a>(
     src: &Root,
     upper: &Root,
     stop: &dyn Fn() -> bool,
-    new_dirs: &mut Vec<(&'a Path, &'a Record)>,
+    new_dirs: &mut BTreeMap<&'a Path, &'a Record>,
 ) -> Result<(), String> {
     let step = |path: &Path, action: &mut dyn FnMut() -> io::Result<()>| {
         if stop() {
@@ -390,14 +440,14 @@ fn write_and_delete<'a>(
         }
         action().map_err(|e| format!("{}: {e}", escape(path)))
     };
-    let applied = || plan.0.iter().filter(|(_, item)| item.verdict.applies());
+    let applied = || plan.items.iter().filter(|(_, item)| item.verdict.applies());
 
     for (path, item) in applied() {
         let Some(record) = &item.upper else { continue };
         let replaces_dir = item.current.as_ref().is_some_and(|c| c.kind == Kind::Dir);
         if replaces_dir {
             let inside: Vec<_> = plan
-                .0
+                .items
                 .range(path.clone()..)
                 .skip(1)
                 .take_while(|(p, _)| p.starts_with(path))
@@ -408,12 +458,12 @@ fn write_and_delete<'a>(
         }
         step(path, &mut || write(src, upper, path, record, item))?;
         if record.kind == Kind::Dir {
-            new_dirs.push((path, record));
+            new_dirs.insert(path, record);
         }
     }
     for (path, item) in applied().rev() {
         let replaced = path.ancestors().skip(1).any(|dir| {
-            plan.0.get(dir).is_some_and(|parent| {
+            plan.items.get(dir).is_some_and(|parent| {
                 parent.verdict.applies()
                     && parent.upper.is_some()
                     && parent.current.as_ref().is_some_and(|c| c.kind == Kind::Dir)
@@ -625,6 +675,18 @@ impl Root {
             dir = open_dir_at(dir.as_raw_fd(), component)?;
         }
         Ok(Entry { dir, name })
+    }
+
+    /// Reads entries of directory `rel` below this root without following symlinks.
+    fn read_dir(&self, rel: &Path) -> io::Result<fs::ReadDir> {
+        let mut dir = self.0.try_clone()?;
+        for component in rel.components() {
+            let Component::Normal(component) = component else {
+                return Err(io::Error::other("invalid path"));
+            };
+            dir = open_dir_at(dir.as_raw_fd(), component)?;
+        }
+        fs::read_dir(Path::new("/proc/self/fd").join(dir.as_raw_fd().to_string()))
     }
 
     fn record(&self, rel: &Path) -> Result<Option<Record>, String> {
@@ -1014,6 +1076,12 @@ mod tests {
             put(&fx.upper.join("new/f"), "new");
             chmod(&fx.upper.join("new"), 0o555);
             put(&fx.upper.join("t/inner"), "x");
+            chmod(&fx.upper.join("t"), 0o555);
+            for (path, secs) in [("new", 3000), ("t", 4000)] {
+                let mut record = Record::read(&fx.upper.join(path)).unwrap();
+                (record.mtime, record.mtime_nsec) = (secs, 123_456_789);
+                set_symlink_mtime(&fx.upper.join(path), &record).unwrap();
+            }
             make_whiteout(&fx.upper.join("z"));
             fx.copy_up("old");
             fs::rename(fx.upper.join("old"), fx.upper.join("renamed")).unwrap();
@@ -1027,11 +1095,19 @@ mod tests {
                 steps.get() > limit
             });
             fx.apply_all(false);
+            let get = |path: &str| {
+                let r = Record::read(&fx.src.join(path)).unwrap();
+                (r.mode, r.mtime, r.mtime_nsec)
+            };
+            assert_eq!(get("new"), (0o555, 3000, 123_456_789));
+            assert_eq!(get("t"), (0o555, 4000, 123_456_789));
             for root in [&fx.src, &fx.upper] {
-                chmod(&root.join("new"), 0o755);
+                for path in ["new", "t"] {
+                    chmod(&root.join(path), 0o755);
+                }
             }
             if result.is_ok() {
-                assert_eq!(limit, plan.0.len());
+                assert_eq!(limit, plan.items.len());
                 return;
             }
         }

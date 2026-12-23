@@ -2,15 +2,16 @@
 //! holding the overlay's `upper/` and `work/`, a `meta` JSON file and the
 //! `baseline` of SRC.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File, Permissions, TryLockError};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, SecondsFormat};
 use serde::{Deserialize, Serialize};
 
-use crate::baseline;
+use crate::{baseline, paths};
 
 /// Format version written to `meta`.
 const META_VERSION: u32 = 1;
@@ -35,20 +36,115 @@ impl State {
         self.dir.join("baseline")
     }
 
-    /// Takes the exclusive lock on the state, held until the returned file is
-    /// closed. `launch` holds it while the sandbox runs and `apply` while it works.
-    /// The file is close-on-exec, so the sandboxed process does not get it.
-    pub fn lock(&self) -> Result<File, String> {
-        let dir = File::open(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
-        match dir.try_lock() {
-            Ok(()) => Ok(dir),
-            Err(TryLockError::WouldBlock) => Err(format!(
-                "state {} is in use by a running launch or apply",
-                self.id
-            )),
-            Err(TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", self.dir.display())),
+    /// Takes the exclusive lock on the state for `apply`, rejecting any
+    /// running `launch` or `apply` whose SRC overlaps `src`.
+    /// The lock is held until the returned file is closed.
+    pub fn lock_apply(&self, src: &Path) -> Result<File, String> {
+        let base = self
+            .dir
+            .parent()
+            .ok_or_else(|| format!("{}: missing parent directory", self.dir.display()))?;
+        let _base_lock = lock_base(base)?;
+        let lock = try_lock_dir(&self.dir, LockKind::Apply, &self.id)?;
+        check_overlapping_active(base, Some(&self.id), src, LockKind::Apply)?;
+        Ok(lock)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LockKind {
+    /// Shared lock held by `launch`; conflicts only with active `apply`s.
+    Launch,
+    /// Exclusive lock held by `apply`; conflicts with any active `launch` or `apply`.
+    Apply,
+}
+
+fn lock_base(base: &Path) -> Result<File, String> {
+    let dir = File::open(base).map_err(|e| format!("{}: {e}", base.display()))?;
+    dir.lock()
+        .map_err(|e| format!("cannot lock {}: {e}", base.display()))?;
+    Ok(dir)
+}
+
+fn try_lock_dir(dir: &Path, kind: LockKind, id: &str) -> Result<File, String> {
+    let file = File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let locked = match kind {
+        LockKind::Launch => file.try_lock_shared(),
+        LockKind::Apply => file.try_lock(),
+    };
+    match locked {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            Err(format!("state {id} is in use by a running launch or apply"))
+        }
+        Err(TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", dir.display())),
+    }
+}
+
+fn check_overlapping_active(
+    base: &Path,
+    skip_id: Option<&str>,
+    src: &Path,
+    kind: LockKind,
+) -> Result<(), String> {
+    let entries = match fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", base.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", base.display()))?;
+        let name = entry.file_name();
+        if skip_id.is_some_and(|id| name == OsStr::new(id)) {
+            continue;
+        }
+        let other_dir = entry.path();
+        let meta = match fs::symlink_metadata(&other_dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", other_dir.display())),
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let file = match File::open(&other_dir) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", other_dir.display())),
+        };
+        let probe = match kind {
+            LockKind::Launch => file.try_lock_shared(),
+            LockKind::Apply => file.try_lock(),
+        };
+        match probe {
+            Ok(()) => continue,
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("cannot lock {}: {e}", other_dir.display()));
+            }
+        }
+        let meta_path = other_dir.join("meta");
+        let bytes = match fs::read(&meta_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("cannot read {}: {e}", meta_path.display())),
+        };
+        let other_meta: Meta = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("cannot parse {}: {e}", meta_path.display()))?;
+        if paths::overlaps(src, &other_meta.src) {
+            let what = match kind {
+                LockKind::Launch => "a running apply",
+                LockKind::Apply => "a running launch or apply",
+            };
+            return Err(format!(
+                "src {} overlaps state {} ({}) which is in use by {what}",
+                src.display(),
+                name.to_string_lossy(),
+                other_meta.src.display()
+            ));
         }
     }
+    Ok(())
 }
 
 /// Contents of the `meta` file.
@@ -76,9 +172,11 @@ pub fn base_dir(home: &Path) -> PathBuf {
         .join("deltawrap")
 }
 
-/// Creates `<base>/<id>/` with `upper/`, `work/`, `baseline` and `meta`.
+/// Creates `<base>/<id>/` with `upper/`, `work/`, `baseline` and `meta`, and
+/// returns it with a shared launch lock held.
 /// The id is `<YYYYmmdd-HHMM>-<src name>-<4 random alphanumerics>`; the directory
 /// is created exclusively and the random part is regenerated on collision.
+/// Fails if an active `apply` overlaps `src`.
 /// On error nothing is left under `base` except `base` itself.
 pub fn create(
     base: &Path,
@@ -86,12 +184,17 @@ pub fn create(
     mount: &Path,
     command: &[OsString],
     now: DateTime<Local>,
-) -> Result<State, String> {
+) -> Result<(State, File), String> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(base)
         .map_err(|e| format!("cannot create {}: {e}", base.display()))?;
+
+    {
+        let _base_lock = lock_base(base)?;
+        check_overlapping_active(base, None, src, LockKind::Launch)?;
+    }
 
     let prefix = format!("{}-{}-", now.format("%Y%m%d-%H%M"), src_name(src));
     // TempDir removes the directory on drop unless keep() is called.
@@ -135,10 +238,16 @@ pub fn create(
     fs::write(&meta_path, json)
         .map_err(|e| format!("cannot write {}: {e}", meta_path.display()))?;
 
-    Ok(State {
-        id,
-        dir: dir.keep(),
-    })
+    let _base_lock = lock_base(base)?;
+    check_overlapping_active(base, Some(&id), src, LockKind::Launch)?;
+    let lock = try_lock_dir(dir.path(), LockKind::Launch, &id)?;
+    Ok((
+        State {
+            id,
+            dir: dir.keep(),
+        },
+        lock,
+    ))
 }
 
 /// Opens the existing state `<base>/<id>/` and reads its `meta`.
@@ -218,12 +327,14 @@ mod tests {
         fs::create_dir(&src).unwrap();
         let command = [OsString::from("claude"), OsString::from("--flag")];
 
-        let state = create(&base, &src, &src, &command, now).unwrap();
+        let (state, lock) = create(&base, &src, &src, &command, now).unwrap();
         assert!(state.baseline().is_file());
-        let lock = state.lock().unwrap();
-        assert!(state.lock().is_err());
+        assert!(state.lock_apply(&src).is_err());
         drop(lock);
-        assert!(state.lock().is_ok());
+        let apply_lock = state.lock_apply(&src).unwrap();
+        assert!(state.lock_apply(&src).is_err());
+        drop(apply_lock);
+        assert!(state.lock_apply(&src).is_ok());
 
         let random = state.id.strip_prefix("20261208-2236-Downloads-").unwrap();
         assert_eq!(random.len(), 4);
@@ -264,5 +375,53 @@ mod tests {
             r#"{"version":2,"id":"old","src":"/s","mount":"/s","started_at":"","command":[]}"#;
         fs::write(dir.join("meta"), meta).unwrap();
         assert!(open(base.path(), "old").is_err());
+    }
+
+    #[test]
+    fn locks_reject_overlapping_src_and_allow_parallel_launches() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().join("deltawrap");
+        let parent = root.path().join("work");
+        let child = parent.join("sub");
+        let sibling = root.path().join("other");
+        for dir in [&parent, &child, &sibling] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let now = Local.with_ymd_and_hms(2026, 12, 8, 22, 36, 12).unwrap();
+        let command = [OsString::from("sh")];
+
+        let (s_sibling, lock_sibling) = create(&base, &sibling, &sibling, &command, now).unwrap();
+        drop(lock_sibling);
+
+        // Parallel launches on overlapping paths are allowed.
+        let (s_parent, lock_parent) = create(&base, &parent, &parent, &command, now).unwrap();
+        let (s_child, lock_child) = create(&base, &child, &child, &command, now).unwrap();
+
+        // While launch on parent is held, child apply is blocked, sibling apply succeeds.
+        assert!(s_child.lock_apply(&child).is_err());
+        let sibling_apply = s_sibling.lock_apply(&sibling).unwrap();
+        drop(sibling_apply);
+
+        // While launch on child is held, parent apply is blocked.
+        drop(lock_parent);
+        assert!(s_parent.lock_apply(&parent).is_err());
+        drop(lock_child);
+
+        // While apply on parent is held, child launch and apply are blocked (without
+        // leaving a stray state dir), sibling launch succeeds.
+        let count_before = fs::read_dir(&base).unwrap().count();
+        let parent_apply = s_parent.lock_apply(&parent).unwrap();
+        assert!(create(&base, &child, &child, &command, now).is_err());
+        assert_eq!(fs::read_dir(&base).unwrap().count(), count_before);
+        assert!(s_child.lock_apply(&child).is_err());
+        let (_, lock_sibling) = create(&base, &sibling, &sibling, &command, now).unwrap();
+        drop(lock_sibling);
+        drop(parent_apply);
+
+        // While apply on child is held, parent launch and apply are blocked.
+        let child_apply = s_child.lock_apply(&child).unwrap();
+        assert!(create(&base, &parent, &parent, &command, now).is_err());
+        assert!(s_parent.lock_apply(&parent).is_err());
+        drop(child_apply);
     }
 }
