@@ -44,6 +44,15 @@ pub enum ColorWhen {
 }
 
 impl ColorWhen {
+    /// Whether to color stdout, given the current environment.
+    pub fn resolve(self) -> bool {
+        self.enabled(
+            io::stdout().is_terminal(),
+            std::env::var_os("TERM").as_deref(),
+            std::env::var_os("NO_COLOR").as_deref(),
+        )
+    }
+
     fn enabled(
         self,
         stdout_is_terminal: bool,
@@ -110,24 +119,25 @@ impl Change {
 pub fn run(args: Args) -> Result<ExitCode, String> {
     let home = paths::home_dir()?;
     let (state, meta) = state::open(&state::base_dir(&home), &args.id)?;
-    match fs::metadata(&meta.src) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err(format!("src {} is not a directory", meta.src.display())),
-        Err(e) => return Err(format!("src {}: {e}", meta.src.display())),
-    }
+    check_src(&meta.src)?;
     let changes = compute(&meta.src, &state.upper())?;
-    let color = args.color.enabled(
-        io::stdout().is_terminal(),
-        std::env::var_os("TERM").as_deref(),
-        std::env::var_os("NO_COLOR").as_deref(),
-    );
-    match print(&changes, color) {
+    match print(&changes, args.color.resolve()) {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(format!("cannot write output: {e}")),
         _ => Ok(ExitCode::SUCCESS),
     }
 }
 
-fn print(changes: &[Change], color: bool) -> io::Result<()> {
+/// Fails unless `src` is an existing directory.
+pub fn check_src(src: &Path) -> Result<(), String> {
+    match fs::metadata(src) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(format!("src {} is not a directory", src.display())),
+        Err(e) => Err(format!("src {}: {e}", src.display())),
+    }
+}
+
+/// Prints one line per change to stdout.
+pub fn print(changes: &[Change], color: bool) -> io::Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
     for change in changes {
         writeln!(out, "{}", colored(change, color))?;
@@ -366,8 +376,8 @@ impl Walker<'_> {
     }
 
     fn contents_equal(&mut self, a: &Path, b: &Path) -> Result<bool, String> {
-        let mut file_a = open_regular(a)?;
-        let mut file_b = open_regular(b)?;
+        let mut file_a = open_regular(a).map_err(io_err(a))?;
+        let mut file_b = open_regular(b).map_err(io_err(b))?;
         loop {
             let len_a = read_full(&mut file_a, &mut self.buf_a).map_err(io_err(a))?;
             let len_b = read_full(&mut file_b, &mut self.buf_b).map_err(io_err(b))?;
@@ -388,11 +398,11 @@ fn signature(meta: &Metadata) -> Signature {
     (meta.len(), meta.mtime(), meta.mtime_nsec(), mode(meta))
 }
 
-fn mode(meta: &Metadata) -> u32 {
+pub fn mode(meta: &Metadata) -> u32 {
     meta.permissions().mode() & 0o7777
 }
 
-fn kind(meta: &Metadata) -> Kind {
+pub fn kind(meta: &Metadata) -> Kind {
     let file_type = meta.file_type();
     if file_type.is_dir() {
         Kind::Dir
@@ -425,14 +435,13 @@ fn list(dir: &Path) -> Result<BTreeSet<OsString>, String> {
 
 /// Opens `path` for reading without following a symlink and without blocking on
 /// a FIFO, and fails unless the opened file is a regular file.
-fn open_regular(path: &Path) -> Result<File, String> {
+pub fn open_regular(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(io_err(path))?;
-    if !file.metadata().map_err(io_err(path))?.is_file() {
-        return Err(format!("{}: not a regular file", path.display()));
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
     }
     Ok(file)
 }
@@ -489,7 +498,7 @@ fn entry(path: &Path, kind: Kind) -> String {
 /// other control characters and
 /// bidirectional formatting characters written as `\u{NNNN}`, and bytes that are
 /// not UTF-8 written as `\xNN`.
-fn escape(path: &Path) -> String {
+pub fn escape(path: &Path) -> String {
     let mut out = String::new();
     for chunk in path.as_os_str().as_bytes().utf8_chunks() {
         for c in chunk.valid().chars() {

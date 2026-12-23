@@ -99,6 +99,7 @@ pub fn run(args: Args) -> Result<ExitCode, String> {
     }
 
     let state = state::create(&state_base, &src, &src, &args.command, chrono::Local::now())?;
+    let _lock = state.lock()?;
     eprintln!("deltawrap: id:    {}", state.id);
     eprintln!("deltawrap: state: {}", state.dir.display());
     eprintln!("deltawrap: src:   {}", src.display());

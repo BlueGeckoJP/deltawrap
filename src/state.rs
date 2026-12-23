@@ -1,13 +1,16 @@
 //! State directories: `${XDG_STATE_HOME:-~/.local/state}/deltawrap/<id>/`
-//! holding the overlay's `upper/` and `work/` and a `meta` JSON file.
+//! holding the overlay's `upper/` and `work/`, a `meta` JSON file and the
+//! `baseline` of SRC.
 
 use std::ffi::OsString;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, Permissions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, SecondsFormat};
 use serde::{Deserialize, Serialize};
+
+use crate::baseline;
 
 /// Format version written to `meta`.
 const META_VERSION: u32 = 1;
@@ -26,6 +29,25 @@ impl State {
 
     pub fn work(&self) -> PathBuf {
         self.dir.join("work")
+    }
+
+    pub fn baseline(&self) -> PathBuf {
+        self.dir.join("baseline")
+    }
+
+    /// Takes the exclusive lock on the state, held until the returned file is
+    /// closed. `launch` holds it while the sandbox runs and `apply` while it works.
+    /// The file is close-on-exec, so the sandboxed process does not get it.
+    pub fn lock(&self) -> Result<File, String> {
+        let dir = File::open(&self.dir).map_err(|e| format!("{}: {e}", self.dir.display()))?;
+        match dir.try_lock() {
+            Ok(()) => Ok(dir),
+            Err(TryLockError::WouldBlock) => Err(format!(
+                "state {} is in use by a running launch or apply",
+                self.id
+            )),
+            Err(TryLockError::Error(e)) => Err(format!("cannot lock {}: {e}", self.dir.display())),
+        }
     }
 }
 
@@ -54,7 +76,7 @@ pub fn base_dir(home: &Path) -> PathBuf {
         .join("deltawrap")
 }
 
-/// Creates `<base>/<id>/` with `upper/`, `work/` and `meta`.
+/// Creates `<base>/<id>/` with `upper/`, `work/`, `baseline` and `meta`.
 /// The id is `<YYYYmmdd-HHMM>-<src name>-<4 random alphanumerics>`; the directory
 /// is created exclusively and the random part is regenerated on collision.
 /// On error nothing is left under `base` except `base` itself.
@@ -90,6 +112,10 @@ pub fn create(
         let path = dir.path().join(sub);
         fs::create_dir(&path).map_err(|e| format!("cannot create {}: {e}", path.display()))?;
     }
+
+    let baseline_path = dir.path().join("baseline");
+    baseline::write(src, &baseline_path)
+        .map_err(|e| format!("cannot write {}: {e}", baseline_path.display()))?;
 
     let meta = Meta {
         version: META_VERSION,
@@ -188,10 +214,16 @@ mod tests {
         let base_parent = tempfile::tempdir().unwrap();
         let base = base_parent.path().join("deltawrap");
         let now = Local.with_ymd_and_hms(2026, 12, 8, 22, 36, 12).unwrap();
-        let src = Path::new("/home/u/Downloads");
+        let src = base_parent.path().join("Downloads");
+        fs::create_dir(&src).unwrap();
         let command = [OsString::from("claude"), OsString::from("--flag")];
 
-        let state = create(&base, src, src, &command, now).unwrap();
+        let state = create(&base, &src, &src, &command, now).unwrap();
+        assert!(state.baseline().is_file());
+        let lock = state.lock().unwrap();
+        assert!(state.lock().is_err());
+        drop(lock);
+        assert!(state.lock().is_ok());
 
         let random = state.id.strip_prefix("20261208-2236-Downloads-").unwrap();
         assert_eq!(random.len(), 4);
@@ -206,8 +238,8 @@ mod tests {
             serde_json::from_slice(&fs::read(state.dir.join("meta")).unwrap()).unwrap();
         assert_eq!(meta["version"], 1);
         assert_eq!(meta["id"], state.id.as_str());
-        assert_eq!(meta["src"], "/home/u/Downloads");
-        assert_eq!(meta["mount"], "/home/u/Downloads");
+        assert_eq!(meta["src"], src.to_str().unwrap());
+        assert_eq!(meta["mount"], src.to_str().unwrap());
         assert_eq!(
             meta["started_at"],
             now.to_rfc3339_opts(SecondsFormat::Secs, false)

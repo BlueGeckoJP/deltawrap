@@ -1,3 +1,5 @@
+mod apply;
+mod baseline;
 mod bwrap;
 mod diff;
 mod launch;
@@ -25,12 +27,15 @@ enum Command {
     Launch(launch::Args),
     /// List differences between SRC and the sandbox view of a state
     Diff(diff::Args),
+    /// Write the changes of a state back to SRC
+    Apply(apply::Args),
 }
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Launch(args) => launch::run(args),
         Command::Diff(args) => diff::run(args),
+        Command::Apply(args) => apply::run(args),
     };
     result.unwrap_or_else(|e| {
         eprintln!("deltawrap: {e}");
