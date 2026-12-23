@@ -145,6 +145,16 @@ pub fn print(changes: &[Change], color: bool) -> io::Result<()> {
     out.flush()
 }
 
+/// Sorts changes by status (A, D, M, R), then by path in natural order
+/// (the destination path for renames).
+pub fn sort(changes: &mut [Change]) {
+    changes.sort_by(|a, b| {
+        a.rank()
+            .cmp(&b.rank())
+            .then_with(|| paths::natural_cmp(a.path(), b.path()))
+    });
+}
+
 /// Computes the changes between `src` and `src` overlaid with `upper`, sorted by
 /// status (A, D, M, R) and then by path in natural order (the destination path
 /// for renames).
@@ -160,11 +170,7 @@ pub fn compute(src: &Path, upper: &Path) -> Result<Vec<Change>, String> {
     walker.dir(Path::new(""), !root_opaque)?;
     walker.detect_renames()?;
     let mut changes = walker.changes;
-    changes.sort_by(|a, b| {
-        a.rank()
-            .cmp(&b.rank())
-            .then_with(|| paths::natural_cmp(a.path(), b.path()))
-    });
+    sort(&mut changes);
     Ok(changes)
 }
 

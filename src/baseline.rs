@@ -173,6 +173,9 @@ fn parse(bytes: &[u8]) -> Option<Baseline> {
             mode: info.next()?.parse().ok()?,
             target: PathBuf::new(),
         };
+        if info.next().is_some() {
+            return None;
+        }
         let path = PathBuf::from(OsStr::from_bytes(fields.next()?));
         let target = PathBuf::from(OsStr::from_bytes(fields.next()?));
         baseline.insert(path, Record { target, ..record });
@@ -225,6 +228,8 @@ mod tests {
         fs::write(&file, b"deltawrap-baseline 1\0").unwrap();
         assert!(read(&file).unwrap().unwrap().is_empty());
         fs::write(&file, b"deltawrap-baseline 1\0f 1 1 1 1\0path\0").unwrap();
+        assert!(read(&file).is_err());
+        fs::write(&file, b"deltawrap-baseline 1\0f 1 1 1 1 extra\0path\0\0").unwrap();
         assert!(read(&file).is_err());
     }
 

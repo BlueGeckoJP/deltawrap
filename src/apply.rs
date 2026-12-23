@@ -8,14 +8,14 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, DirBuilder, File, FileTimes, OpenOptions, Permissions};
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
@@ -35,6 +35,18 @@ pub struct Args {
     /// Overwrite entries that also changed in SRC since launch, and accept states without a baseline
     #[arg(long)]
     force: bool,
+
+    /// Color each line by status; `--color` alone means `always`
+    #[arg(
+        long,
+        value_name = "WHEN",
+        value_enum,
+        default_value = "auto",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "always"
+    )]
+    color: ColorWhen,
 
     /// State id printed by `deltawrap launch`
     id: String,
@@ -95,22 +107,39 @@ pub fn run(args: Args) -> Result<ExitCode, String> {
         eprintln!("deltawrap: nothing to apply");
         return Ok(ExitCode::SUCCESS);
     }
-    diff::print(&changes, ColorWhen::Auto.resolve())
-        .map_err(|e| format!("cannot write output: {e}"))?;
+    diff::print(&changes, args.color.resolve()).map_err(|e| format!("cannot write output: {e}"))?;
     if !args.yes && !confirm(changes.len(), &meta.src)? {
         eprintln!("deltawrap: nothing was applied");
         return Ok(ExitCode::FAILURE);
     }
 
     // Installed after the prompt so that Ctrl-C there ends the process.
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop_signal = Arc::new(AtomicUsize::new(0));
     for signal in [SIGINT, SIGTERM, SIGHUP] {
-        signal_hook::flag::register(signal, Arc::clone(&stop))
+        signal_hook::flag::register_usize(signal, Arc::clone(&stop_signal), signal as usize)
             .map_err(|e| format!("cannot install signal handlers: {e}"))?;
     }
-    execute(&plan, &src, &upper, &|| stop.load(Ordering::Relaxed)).map_err(|e| {
-        format!("{e}\ndeltawrap: stopped partway; run the same command again to apply the rest")
-    })?;
+    if let Err(err) = execute(&plan, &src, &upper, &|| {
+        stop_signal.load(Ordering::Relaxed) != 0
+    }) {
+        eprintln!("deltawrap: {}", err.message);
+        if err.partial {
+            if err.message.contains("changed in SRC while applying") {
+                eprintln!(
+                    "deltawrap: stopped partway; inspect the change in SRC before re-running"
+                );
+            } else {
+                eprintln!(
+                    "deltawrap: stopped partway; run the same command again to apply the rest"
+                );
+            }
+        }
+        let code = match stop_signal.load(Ordering::Relaxed) {
+            0 => ExitCode::FAILURE,
+            sig => ExitCode::from(u8::try_from(128 + sig).unwrap_or(1)),
+        };
+        return Ok(code);
+    }
     eprintln!("deltawrap: applied {} change(s)", changes.len());
     Ok(ExitCode::SUCCESS)
 }
@@ -121,9 +150,12 @@ fn confirm(count: usize, src: &Path) -> Result<bool, String> {
     }
     eprint!("Apply {count} change(s) to {}? [y/N] ", escape(src));
     let mut answer = String::new();
-    io::stdin()
+    let n = io::stdin()
         .read_line(&mut answer)
         .map_err(|e| format!("cannot read the answer: {e}"))?;
+    if n == 0 {
+        eprintln!();
+    }
     Ok(matches!(
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
@@ -181,7 +213,7 @@ impl Plan {
     /// becomes an addition or a deletion.
     fn applied_changes(&self, changes: Vec<Change>) -> Vec<Change> {
         let applies = |path: &Path| self.items[path].verdict.applies();
-        changes
+        let mut applied: Vec<Change> = changes
             .into_iter()
             .filter_map(|change| match change {
                 Change::Renamed { from, to } => match (applies(&from), applies(&to)) {
@@ -200,7 +232,9 @@ impl Plan {
                 | Change::Deleted { ref path, .. }
                 | Change::Modified { ref path, .. } => applies(path).then_some(change),
             })
-            .collect()
+            .collect();
+        diff::sort(&mut applied);
+        applied
     }
 }
 
@@ -398,19 +432,35 @@ fn inherit_verdicts(
 /// are deleted just before. Stops at the first error or when `stop` returns true, which
 /// is asked before each entry.
 /// Running `plan` and `execute` again continues from there.
-fn execute(plan: &Plan, src: &Root, upper: &Root, stop: &dyn Fn() -> bool) -> Result<(), String> {
+#[derive(Debug)]
+struct ExecuteError {
+    message: String,
+    /// True if at least one entry was written or deleted before stopping.
+    partial: bool,
+}
+
+fn execute(
+    plan: &Plan,
+    src: &Root,
+    upper: &Root,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), ExecuteError> {
     let mut new_dirs: BTreeMap<&Path, &Record> = plan
         .finish_dirs
         .iter()
         .map(|(p, r)| (p.as_path(), r))
         .collect();
-    let result = write_and_delete(plan, src, upper, stop, &mut new_dirs);
+    let mut done = 0usize;
+    let result = write_and_delete(plan, src, upper, stop, &mut new_dirs, &mut done);
     // Writing into a directory changes its mtime and needs write permission, so
     // both are set at the end. After an error the owner keeps full access so
     // that the next run can continue inside; the next run finds those
     // directories via `plan.finish_dirs` and sets their final mode and mtime.
     let extra = if result.is_ok() { 0 } else { 0o700 };
-    let mut finished = Ok(());
+    let mut errors = Vec::new();
+    if let Err(e) = result {
+        errors.push(e);
+    }
     for (path, record) in new_dirs.into_iter().rev() {
         let set = src.entry(path).and_then(|entry| {
             let dir = OpenOptions::new()
@@ -421,10 +471,17 @@ fn execute(plan: &Plan, src: &Root, upper: &Root, stop: &dyn Fn() -> bool) -> Re
             dir.set_permissions(Permissions::from_mode(record.mode & MODE_MASK | extra))
         });
         if let Err(e) = set {
-            finished = Err(format!("{}: {e}", escape(path)));
+            errors.push(format!("{}: {e}", escape(path)));
         }
     }
-    result.and(finished)
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ExecuteError {
+            message: errors.join("\n"),
+            partial: done > 0,
+        })
+    }
 }
 
 fn write_and_delete<'a>(
@@ -433,12 +490,22 @@ fn write_and_delete<'a>(
     upper: &Root,
     stop: &dyn Fn() -> bool,
     new_dirs: &mut BTreeMap<&'a Path, &'a Record>,
+    done: &mut usize,
 ) -> Result<(), String> {
-    let step = |path: &Path, action: &mut dyn FnMut() -> io::Result<()>| {
+    let mut step = |path: &Path, action: &mut dyn FnMut() -> io::Result<()>| {
         if stop() {
             return Err("interrupted".to_owned());
         }
-        action().map_err(|e| format!("{}: {e}", escape(path)))
+        match action() {
+            Ok(()) => {
+                *done += 1;
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && stop() => {
+                Err("interrupted".to_owned())
+            }
+            Err(e) => Err(format!("{}: {e}", escape(path))),
+        }
     };
     let applied = || plan.items.iter().filter(|(_, item)| item.verdict.applies());
 
@@ -456,7 +523,7 @@ fn write_and_delete<'a>(
                 step(child, &mut || delete(src, child, child_item))?;
             }
         }
-        step(path, &mut || write(src, upper, path, record, item))?;
+        step(path, &mut || write(src, upper, path, record, item, stop))?;
         if record.kind == Kind::Dir {
             new_dirs.insert(path, record);
         }
@@ -504,11 +571,18 @@ fn remove(path: &Path, kind: Kind) -> io::Result<()> {
 
 /// Writes one entry from upper to SRC. It is prepared under a temporary name in
 /// the same directory and then moved into place.
-fn write(src: &Root, upper: &Root, path: &Path, record: &Record, item: &Item) -> io::Result<()> {
+fn write(
+    src: &Root,
+    upper: &Root,
+    path: &Path,
+    record: &Record,
+    item: &Item,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<()> {
     let entry = src.entry(path)?;
     let temp = entry.sibling(temp_name());
     let prepared = match record.kind {
-        Kind::File => copy_file(&upper.entry(path)?.path(), &temp, record),
+        Kind::File => copy_file(&upper.entry(path)?.path(), &temp, record, stop),
         Kind::Symlink => {
             symlink(&record.target, &temp).and_then(|()| set_symlink_mtime(&temp, record))
         }
@@ -525,14 +599,26 @@ fn write(src: &Root, upper: &Root, path: &Path, record: &Record, item: &Item) ->
     placed
 }
 
-fn copy_file(from: &Path, to: &Path, record: &Record) -> io::Result<()> {
+fn copy_file(from: &Path, to: &Path, record: &Record, stop: &dyn Fn() -> bool) -> io::Result<()> {
     let mut input = diff::open_regular(from)?;
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(to)?;
-    io::copy(&mut input, &mut output)?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if stop() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+        }
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        output.write_all(&buf[..n])?;
+    }
     output.set_permissions(Permissions::from_mode(record.mode & MODE_MASK))?;
     set_mtime(&output, record)
 }
@@ -796,7 +882,7 @@ mod tests {
             )
         }
 
-        fn execute(&self, plan: &Plan) -> Result<(), String> {
+        fn execute(&self, plan: &Plan) -> Result<(), ExecuteError> {
             let (src, upper) = self.roots();
             execute(plan, &src, &upper, &|| false)
         }
@@ -1055,7 +1141,9 @@ mod tests {
         make_whiteout(&fx.upper.join("d"));
         let (_, plan) = fx.plan(true);
         put(&fx.src.join("m"), "host edit");
-        assert!(fx.execute(&plan).unwrap_err().contains("m: changed"));
+        let err = fx.execute(&plan).unwrap_err();
+        assert!(err.message.contains("m: changed"));
+        assert!(!err.partial);
         assert_eq!(read(fx.src.join("m")), "host edit");
         fx.assert_no_temp_files();
 
@@ -1107,10 +1195,42 @@ mod tests {
                 }
             }
             if result.is_ok() {
-                assert_eq!(limit, plan.items.len());
+                assert!(limit > plan.items.len());
                 return;
             }
         }
+    }
+
+    #[test]
+    fn applied_changes_resorts_degraded_rename() {
+        let fx = Fixture::new(&["a", "m"]);
+        fx.copy_up("a");
+        fs::rename(fx.upper.join("a"), fx.upper.join("b")).unwrap();
+        make_whiteout(&fx.upper.join("a"));
+        put(&fx.upper.join("m"), "sandbox");
+        put(&fx.src.join("b"), "host");
+
+        let (changes, plan) = fx.plan(true);
+        let mut items = plan.items;
+        items.get_mut(Path::new("b")).unwrap().verdict = Verdict::KeepHost;
+        let plan = Plan {
+            items,
+            finish_dirs: plan.finish_dirs,
+        };
+        let applied = plan.applied_changes(changes);
+        assert_eq!(
+            applied,
+            [
+                Change::Deleted {
+                    path: PathBuf::from("a"),
+                    kind: Kind::File,
+                },
+                Change::Modified {
+                    path: PathBuf::from("m"),
+                    kind: Kind::File,
+                },
+            ]
+        );
     }
 
     #[test]
